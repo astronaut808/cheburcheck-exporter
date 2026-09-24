@@ -1,13 +1,16 @@
 services:
   cheburcheck-exporter:
-    build: .
+    image: ghcr.io/astronaut808/cheburcheck-exporter:latest
+    pull_policy: always
     container_name: cheburcheck-exporter
     restart: unless-stopped
     ports:
       - "10056:10056"
     volumes:
       - ./config.yaml:/etc/cheburcheck-exporter/config.yaml:ro
-      - cheburcheck-data:/var/lib/cheburcheck-exporter
-
-volumes:
-  cheburcheck-data:
+      - ./data:/var/lib/cheburcheck-exporter
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -1,0 +1,15 @@
+services:
+  cheburcheck-exporter:
+    build: .
+    container_name: cheburcheck-exporter
+    restart: unless-stopped
+    ports:
+      - "10056:10056"
+    volumes:
+      - ./config.yaml:/etc/cheburcheck-exporter/config.yaml:ro
+      - ./data:/var/lib/cheburcheck-exporter
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
