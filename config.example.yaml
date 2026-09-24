@@ -1,0 +1,15 @@
+listen: "0.0.0.0:10056"
+
+static:
+  interval: "5m"
+
+dynamic:
+  enabled: false
+  interval: "3h"
+  base_url: "https://cheburcheck.ru"
+
+targets:
+  - name: "example-ip"
+    target: "203.0.113.10"
+  - name: "example-domain"
+    target: "example.com"

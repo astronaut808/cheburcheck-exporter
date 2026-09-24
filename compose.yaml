@@ -1,0 +1,13 @@
+services:
+  cheburcheck-exporter:
+    build: .
+    container_name: cheburcheck-exporter
+    restart: unless-stopped
+    ports:
+      - "10056:10056"
+    volumes:
+      - ./config.yaml:/etc/cheburcheck-exporter/config.yaml:ro
+      - cheburcheck-data:/var/lib/cheburcheck-exporter
+
+volumes:
+  cheburcheck-data:

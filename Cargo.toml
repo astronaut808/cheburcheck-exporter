@@ -1,0 +1,24 @@
+[package]
+name = "cheburcheck-exporter"
+version = "0.1.0"
+edition = "2024"
+license = "BSD-3-Clause"
+description = "Small Prometheus exporter for Cheburcheck static and dynamic checks"
+
+[dependencies]
+querying = { git = "https://github.com/LowderPlay/cheburcheck", rev = "6bf1fb4db2470bd67b17461784105868e88b71c9" }
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "stream", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+humantime = "2"
+ipnet = "2"
+futures-util = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+thiserror = "2"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
