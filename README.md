@@ -12,7 +12,7 @@ The dependency is pinned to Cheburcheck commit [`6bf1fb4db2470bd67b1746178410586
 
 Targets can be a domain, IPv4 address, IPv6 address, IPv4 subnet (`/8` or longer), IPv6 subnet (`/32` or longer), or ASN (`AS13335`), matching upstream `Target`. Targets are not ports or URLs. The default check interval is five minutes. The exporter downloads the same RKN, CDN and GeoIP sources as `querying`; it does not contact `cheburcheck.ru` for static checks.
 
-Downloaded databases are cached in `/var/lib/cheburcheck-exporter` in the container. The Compose volume preserves them across restarts. Databases refresh every six hours; failed refreshes retry after five minutes and retain the last valid in-memory data. Before the first successful cache load or download, target checks wait so missing databases cannot look like a clear verdict.
+Downloaded databases are cached in `/var/lib/cheburcheck-exporter` in the container. The Compose bind mount at `./data` preserves them across restarts. Databases refresh every six hours; failed refreshes retry after five minutes and retain the last valid in-memory data. Before the first successful cache load or download, target checks wait so missing databases cannot look like a clear verdict.
 
 ## Dynamic TSPU checks
 
@@ -45,16 +45,16 @@ targets:
 
 ```sh
 cp config.example.yaml config.yaml
-docker compose up -d --build
+docker compose up -d
 curl -fsS http://localhost:10056/health
 curl -fsS http://localhost:10056/metrics
 ```
 
-The Compose file runs one container. A named volume holds downloaded databases. The image uses a pinned, minimal distroless runtime, runs as an unprivileged user and checks `/health` internally.
+The default Compose file pulls the public image from GHCR. To build the image locally instead, run `docker compose -f compose.build.yaml up -d --build`. Both files run one container and bind mount `./data` for downloaded databases. The image uses a pinned, minimal distroless runtime, runs as an unprivileged user and checks `/health` internally.
 
 ## Development and CI
 
-The project uses Rust 1.94.1. Run the same checks locally with `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets --all-features -- -D warnings`, and `cargo test --locked --all-targets`. GitHub Actions runs these checks for pushes and pull requests to `master`, audits dependencies, scans source with Semgrep and Trivy, builds the Docker image, verifies its HTTP endpoints, and scans the image with Trivy. Security scans also run weekly. Dependabot opens weekly updates for Cargo, GitHub Actions and Docker dependencies. The CI image is tested locally in the workflow; it is not published to a registry.
+The project toolchain and CI use Rust 1.94.1. Run the same checks locally with `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets --all-features -- -D warnings`, and `cargo test --locked --all-targets`. GitHub Actions runs these checks for pushes and pull requests to `master`, audits dependencies, scans source with Semgrep and Trivy, builds the Docker image, verifies its HTTP endpoints, and scans the image with Trivy. Security scans also run weekly. Dependabot opens weekly updates for Cargo, GitHub Actions and Docker dependencies. After a successful push to `master`, CI publishes `latest` and a commit SHA tag to GHCR.
 
 The local `config.yaml` is ignored by Git. Keep personal targets there; `config.example.yaml` contains documentation addresses only.
 
