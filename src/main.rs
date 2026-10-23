@@ -156,11 +156,7 @@ fn healthcheck() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn run_dynamic_loop(config: ValidatedConfig, state: Arc<AppState>) {
-    let client = match reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .user_agent(concat!("cheburcheck-exporter/", env!("CARGO_PKG_VERSION")))
-        .build()
-    {
+    let client = match dynamic_checker::client() {
         Ok(client) => client,
         Err(error) => {
             tracing::error!(%error, "dynamic HTTP client initialization failed");

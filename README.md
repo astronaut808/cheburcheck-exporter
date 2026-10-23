@@ -16,7 +16,9 @@ Downloaded databases are cached in `/var/lib/cheburcheck-exporter` in the contai
 
 ## Dynamic TSPU checks
 
-Dynamic checks are **disabled by default**. Set `dynamic.enabled: true` to query `GET /api/v1/check?target=...`, then stream `GET /api/v1/probe/<UUID>` via SSE. Results include each responding probe's original verdicts, including `tspu_block` when reported by upstream. The exporter processes targets sequentially, spaces requests by at least 15 seconds and pauses 15 minutes after HTTP 429. The default interval is three hours, matching the upstream probe cache's default TTL; shorter intervals are rejected.
+Dynamic checks are **disabled by default**. Set `dynamic.enabled: true` to query `GET /api/v1/check?target=...`, then stream `GET /api/v1/probe/<context>` via SSE. The returned context is forwarded as an opaque path segment: both current signed contexts and legacy UUIDs are supported. The upstream server validates the signature; the exporter does not decode the token or expose it in metrics or request errors. Redirects are rejected. A validated `done` event completes the check even if the SSE connection stays open.
+
+Results preserve each responding probe's original verdicts, including `tspu_block`, `cdn_block`, and future verdicts reported by upstream. `cdn_block` is the remote probe's classification; the local static CDN list match remains a separate metric. The exporter processes targets sequentially, spaces requests by at least 15 seconds and pauses 15 minutes after HTTP 429. The default interval is three hours, matching the upstream probe cache's default TTL; shorter intervals are rejected.
 
 Dynamic probing supports domains and public IPv4/IPv6 targets only. Upstream rejects subnet and ASN probes, and IP probes may be unavailable if its traceroute feature is disabled. Static checks for these targets continue. **Do not use dynamic mode for bulk scanning.** Public API defaults are 30 static requests/min/IP and 5 probe requests/min/IP; the upstream operator may change these limits. Failed dynamic fetches set `cheburcheck_dynamic_check_success` to 0 and retain the last successful probe snapshot.
 
@@ -52,9 +54,13 @@ curl -fsS http://localhost:10056/metrics
 
 The default Compose file pulls the public image from GHCR. To build the image locally instead, run `docker compose -f compose.build.yaml up -d --build`. Both files run one container and bind mount `./data` for downloaded databases. The image uses a pinned, minimal distroless runtime, runs as an unprivileged user and checks `/health` internally.
 
+Set `CHEBURCHECK_EXPORTER_IMAGE` to select a specific image tag without editing Compose. For an image already built or loaded on this host, use `CHEBURCHECK_EXPORTER_IMAGE=cheburcheck-exporter:local docker compose up -d --pull never`. Omit `--pull never` when selecting a published GHCR tag.
+
 ## Development and CI
 
-The project toolchain and CI use Rust 1.94.1. Run the same checks locally with `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets --all-features -- -D warnings`, and `cargo test --locked --all-targets`. GitHub Actions runs these checks for pushes and pull requests to `master`, audits dependencies, scans source with Semgrep and Trivy, builds the Docker image, verifies its HTTP endpoints, and scans the image with Trivy. Security scans also run weekly. Dependabot opens weekly updates for Cargo, GitHub Actions and Docker dependencies. After a successful push to `master`, CI publishes `latest` and a commit SHA tag to GHCR.
+The project toolchain, CI, and Docker builder use Rust 1.99. Run the same checks locally with `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets --all-features -- -D warnings`, and `cargo test --locked --all-targets`. The regression tests run against local HTTP fixtures, covering signed contexts, legacy UUIDs, `cdn_block` metrics, terminal SSE events, rejected redirects, rate limits, expired contexts, and redacted network errors. GitHub Actions runs these checks for pushes and pull requests to `master`, audits dependencies, scans source with Semgrep and Trivy, builds the Docker image, verifies its HTTP endpoints, and scans the image with Trivy. Security scans also run weekly. Dependabot opens weekly updates for Cargo, GitHub Actions and Docker dependencies. After a successful push to `master`, CI publishes `latest` and a commit SHA tag to GHCR.
+
+Pushes to `test/dynamic-refresh` run the same checks and publish `testing` and a commit SHA tag after they pass. Only `master` publishes `latest`. To try the test build with the repository Compose file, run `CHEBURCHECK_EXPORTER_IMAGE=ghcr.io/astronaut808/cheburcheck-exporter:testing docker compose up -d cheburcheck-exporter`. For an existing Compose file with a hardcoded image, change only the exporter image tag to `testing`, then pull and recreate that service. Use the commit SHA tag to keep a specific tested build.
 
 The local `config.yaml` is ignored by Git. Keep personal targets there; `config.example.yaml` contains documentation addresses only.
 
@@ -82,7 +88,7 @@ Static `blocked` follows upstream list matching and does not itself detect TSPU.
 
 ## Upstream Cheburcheck
 
-The exporter was checked against the upstream default branch on 2026-09-25. [FAQ](https://cheburcheck.ru/kb/faq) explains static sources, and [dynamic probing](https://cheburcheck.ru/kb/probing) explains distributed measurements. The API protocol and rate/cache defaults are taken from the pinned upstream source; a running public server can override its defaults.
+The dynamic client was checked against upstream `website-v1.5.4` on 2026-10-24. The local `querying` library remains pinned to the commit above because its source has not changed in those upstream updates. [FAQ](https://cheburcheck.ru/kb/faq) explains static sources, and [dynamic probing](https://cheburcheck.ru/kb/probing) explains distributed measurements. A running public server can override the rate/cache defaults from upstream source.
 
 ## License
 
