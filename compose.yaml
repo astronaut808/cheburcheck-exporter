@@ -1,6 +1,6 @@
 services:
   cheburcheck-exporter:
-    image: ghcr.io/astronaut808/cheburcheck-exporter:latest
+    image: ${CHEBURCHECK_EXPORTER_IMAGE:-ghcr.io/astronaut808/cheburcheck-exporter:latest}
     pull_policy: always
     container_name: cheburcheck-exporter
     restart: unless-stopped

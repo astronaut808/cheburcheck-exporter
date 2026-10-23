@@ -8,6 +8,7 @@ use thiserror::Error;
 
 const MAX_SSE_LINE_BYTES: usize = 64 * 1024;
 const MAX_SSE_EVENT_BYTES: usize = 1024 * 1024;
+const MAX_CHECK_CONTEXT_BYTES: usize = 4096;
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const STREAM_TOTAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
@@ -78,8 +79,8 @@ pub enum DynamicError {
     },
     #[error("Cheburcheck check response has no probe job id")]
     MissingJobId,
-    #[error("Cheburcheck check response has an invalid probe job id: {0}")]
-    InvalidJobId(String),
+    #[error("Cheburcheck check response has an invalid probe context")]
+    InvalidJobId,
     #[error("invalid JSON in Cheburcheck {event} event: {source}")]
     InvalidJson {
         event: &'static str,
@@ -102,6 +103,14 @@ impl DynamicError {
     }
 }
 
+pub fn client() -> Result<Client, reqwest::Error> {
+    Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!("cheburcheck-exporter/", env!("CARGO_PKG_VERSION")))
+        .build()
+}
+
 /// Runs the two upstream requests in sequence and consumes the probe SSE stream once.
 /// There are deliberately no retries here: callers schedule this at the upstream cache interval.
 pub async fn fetch(
@@ -122,21 +131,15 @@ pub async fn fetch(
         .await
         .map_err(|source| DynamicError::Request {
             endpoint: "check",
-            source,
+            source: source.without_url(),
         })?;
     ensure_success("check", check.status())?;
     let check: CheckResponse = check.json().await.map_err(|source| DynamicError::Request {
         endpoint: "check",
-        source,
+        source: source.without_url(),
     })?;
     let job_id = check.id.ok_or(DynamicError::MissingJobId)?;
-    if !is_uuid(&job_id) {
-        return Err(DynamicError::InvalidJobId(job_id));
-    }
-
-    let probe_url = base
-        .join(&format!("/api/v1/probe/{job_id}"))
-        .map_err(|error| DynamicError::InvalidBaseUrl(error.to_string()))?;
+    let probe_url = probe_url(&base, &job_id)?;
     let response = client
         .get(probe_url)
         .header(reqwest::header::ACCEPT, "text/event-stream")
@@ -145,7 +148,7 @@ pub async fn fetch(
         .await
         .map_err(|source| DynamicError::Request {
             endpoint: "probe",
-            source,
+            source: source.without_url(),
         })?;
     ensure_success("probe", response.status())?;
 
@@ -164,7 +167,7 @@ pub async fn fetch(
             Ok(Some(Err(source))) => {
                 return Err(DynamicError::Request {
                     endpoint: "probe stream",
-                    source,
+                    source: source.without_url(),
                 });
             }
             Ok(Some(Ok(chunk))) => chunk,
@@ -172,6 +175,9 @@ pub async fn fetch(
         };
         for event in parser.push(&chunk)? {
             snapshot.handle(event)?;
+            if snapshot.done {
+                return snapshot.finish();
+            }
         }
     }
     for event in parser.finish()? {
@@ -199,12 +205,26 @@ fn ensure_success(endpoint: &'static str, status: StatusCode) -> Result<(), Dyna
     }
 }
 
-fn is_uuid(value: &str) -> bool {
-    value.len() == 36
-        && value.bytes().enumerate().all(|(index, byte)| {
-            matches!(index, 8 | 13 | 18 | 23) && byte == b'-'
-                || !matches!(index, 8 | 13 | 18 | 23) && byte.is_ascii_hexdigit()
-        })
+fn probe_url(base: &Url, context: &str) -> Result<Url, DynamicError> {
+    // The context is opaque: current servers sign it, older servers return a UUID.
+    // Validate transport safety only; the upstream server verifies the signature.
+    if context.is_empty()
+        || context.len() > MAX_CHECK_CONTEXT_BYTES
+        || matches!(context, "." | "..")
+        || !context
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return Err(DynamicError::InvalidJobId);
+    }
+    let mut url = base
+        .join("/api/v1/probe/")
+        .map_err(|error| DynamicError::InvalidBaseUrl(error.to_string()))?;
+    url.path_segments_mut()
+        .map_err(|()| DynamicError::InvalidBaseUrl("URL cannot contain path segments".into()))?
+        .pop_if_empty()
+        .push(context);
+    Ok(url)
 }
 
 #[derive(Deserialize)]
@@ -528,6 +548,280 @@ impl SseParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{
+        Json, Router,
+        body::Body,
+        extract::{Path, Query},
+        response::Response,
+        routing::get,
+    };
+    use std::{
+        collections::HashMap,
+        convert::Infallible,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    // Synthetic JWT-shaped fixture with a deliberately invalid signature.
+    const SIGNED_CONTEXT: &str =
+        "eyJhbGciOiJIUzI1NiJ9.eyJ0YXJnZXQiOiJleGFtcGxlLmNvbSJ9.example_signature-123"; // gitleaks:allow
+    const LEGACY_ID: &str = "01234567-89ab-cdef-0123-456789abcdef";
+
+    struct TestServer {
+        origin: String,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn serve(app: Router) -> TestServer {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        TestServer { origin, task }
+    }
+
+    #[tokio::test]
+    async fn http_accepts_signed_context_and_legacy_uuid_and_finishes_without_eof() {
+        for context in [SIGNED_CONTEXT, LEGACY_ID] {
+            let requests = Arc::new(AtomicUsize::new(0));
+            let check_requests = requests.clone();
+            let probe_requests = requests.clone();
+            let app = Router::new()
+                .route("/api/v1/check", get(move |Query(query): Query<HashMap<String, String>>| {
+                    let requests = check_requests.clone();
+                    async move {
+                        assert_eq!(query.get("target").map(String::as_str), Some("example.com"));
+                        requests.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!({"id": context}))
+                    }
+                }))
+                .route("/api/v1/probe/{context}", get(move |Path(received): Path<String>| {
+                    let requests = probe_requests.clone();
+                    async move {
+                        assert_eq!(received, context);
+                        requests.fetch_add(1, Ordering::SeqCst);
+                        let stream = futures_util::stream::iter([
+                            Ok::<_, Infallible>("event: started\ndata: {\"online_probes\":1}\n\nevent: res"),
+                            Ok("ult\ndata: {\"probe_id\":\"7\",\"verdicts\":[\"cdn_block\"],\"dpi_hop\":0,\"host_results\":[{\"host_id\":\"cdn\",\"host\":\"Blacklist\",\"probe_evidence\":{\"type\":\"DataTimeout\",\"bytes\":16384}}]}\n\nevent: done\ndata: {\"status\":\"done\",\"response_count\":1,\"online_probes\":1}\n\n"),
+                        ]).chain(futures_util::stream::pending());
+                        Response::builder()
+                            .header("content-type", "text/event-stream")
+                            .body(Body::from_stream(stream))
+                            .unwrap()
+                    }
+                }));
+            let server = serve(app).await;
+            let snapshot = tokio::time::timeout(
+                Duration::from_secs(2),
+                fetch(&client().unwrap(), &server.origin, "example.com"),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(requests.load(Ordering::SeqCst), 2);
+            assert_eq!(snapshot.responded_probes, 1);
+            assert_eq!(snapshot.probes[0].verdicts, ["cdn_block"]);
+            assert_eq!(snapshot.probes[0].dpi_hop, Some(0));
+            assert_eq!(
+                snapshot.probes[0].host_results[0].data_timeout_bytes,
+                Some(16384)
+            );
+
+            let mut state = crate::metrics::DynamicState::default();
+            state.record_success(snapshot, 123.0);
+            let metrics = crate::metrics::render(
+                &[crate::config::TargetConfig {
+                    name: "test".into(),
+                    target: "example.com".into(),
+                }],
+                &[crate::static_checker::StaticSnapshot::default()],
+                &[state],
+                &crate::static_checker::DatabaseSnapshot::default(),
+                true,
+            );
+            assert!(metrics.contains(
+                "cheburcheck_dynamic_check_success{name=\"test\",target=\"example.com\"} 1"
+            ));
+            assert!(metrics.contains("cheburcheck_dynamic_verdict_count{name=\"test\",target=\"example.com\",verdict=\"cdn_block\"} 1"));
+            assert!(!metrics.contains(context));
+        }
+    }
+
+    #[test]
+    fn context_cannot_change_url_origin_or_route_or_exceed_limits() {
+        let base = Url::parse("https://cheburcheck.ru").unwrap();
+        for context in [
+            "",
+            ".",
+            "..",
+            "../check",
+            "https://elsewhere.test",
+            "token?x=1",
+            "token#x",
+            "token%2Fother",
+            "a b",
+            "a\nb",
+            "токен",
+        ] {
+            let error = probe_url(&base, context).unwrap_err();
+            assert!(matches!(error, DynamicError::InvalidJobId));
+            assert_eq!(
+                error.to_string(),
+                "Cheburcheck check response has an invalid probe context"
+            );
+        }
+        assert!(probe_url(&base, &"a".repeat(MAX_CHECK_CONTEXT_BYTES + 1)).is_err());
+        let url = probe_url(&base, SIGNED_CONTEXT).unwrap();
+        assert_eq!(url.origin(), base.origin());
+        assert_eq!(url.path(), format!("/api/v1/probe/{SIGNED_CONTEXT}"));
+        assert!(url.query().is_none());
+        assert!(url.fragment().is_none());
+    }
+
+    #[tokio::test]
+    async fn http_reports_rate_limits_and_expired_context_without_retrying() {
+        for (check_status, probe_status, endpoint) in [
+            (StatusCode::TOO_MANY_REQUESTS, StatusCode::OK, "check"),
+            (StatusCode::OK, StatusCode::TOO_MANY_REQUESTS, "probe"),
+            (StatusCode::OK, StatusCode::UNAUTHORIZED, "probe"),
+        ] {
+            let requests = Arc::new(AtomicUsize::new(0));
+            let check_requests = requests.clone();
+            let probe_requests = requests.clone();
+            let server = serve(
+                Router::new()
+                    .route(
+                        "/api/v1/check",
+                        get(move || {
+                            let requests = check_requests.clone();
+                            async move {
+                                requests.fetch_add(1, Ordering::SeqCst);
+                                (
+                                    check_status,
+                                    Json(serde_json::json!({"id": SIGNED_CONTEXT})),
+                                )
+                            }
+                        }),
+                    )
+                    .route(
+                        "/api/v1/probe/{context}",
+                        get(move || {
+                            let requests = probe_requests.clone();
+                            async move {
+                                requests.fetch_add(1, Ordering::SeqCst);
+                                probe_status
+                            }
+                        }),
+                    ),
+            )
+            .await;
+            let error = fetch(&client().unwrap(), &server.origin, "example.com")
+                .await
+                .unwrap_err();
+            if probe_status == StatusCode::UNAUTHORIZED {
+                assert!(matches!(
+                    error,
+                    DynamicError::HttpStatus {
+                        status: StatusCode::UNAUTHORIZED,
+                        endpoint: "probe"
+                    }
+                ));
+            } else {
+                assert!(
+                    matches!(error, DynamicError::RateLimited { endpoint: actual } if actual == endpoint)
+                );
+            }
+            assert!(!format!("{error:?} {error}").contains(SIGNED_CONTEXT));
+            assert_eq!(
+                requests.load(Ordering::SeqCst),
+                if endpoint == "check" { 1 } else { 2 }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn http_does_not_follow_probe_redirects() {
+        let server = serve(
+            Router::new()
+                .route(
+                    "/api/v1/check",
+                    get(|| async { Json(serde_json::json!({"id": SIGNED_CONTEXT})) }),
+                )
+                .route(
+                    "/api/v1/probe/{context}",
+                    get(|| async { axum::response::Redirect::temporary("/unexpected") }),
+                )
+                .route("/unexpected", get(|| async { StatusCode::IM_A_TEAPOT })),
+        )
+        .await;
+        assert!(matches!(
+            fetch(&client().unwrap(), &server.origin, "example.com").await,
+            Err(DynamicError::HttpStatus {
+                endpoint: "probe",
+                status: StatusCode::TEMPORARY_REDIRECT
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn http_stream_transport_errors_do_not_expose_signed_context() {
+        let server = serve(
+            Router::new()
+                .route(
+                    "/api/v1/check",
+                    get(|| async { Json(serde_json::json!({"id": SIGNED_CONTEXT})) }),
+                )
+                .route(
+                    "/api/v1/probe/{context}",
+                    get(|| async {
+                        let stream = futures_util::stream::once(async {
+                            Ok::<_, std::io::Error>(
+                                "event: started\ndata: {\"online_probes\":1}\n\n",
+                            )
+                        })
+                        .chain(futures_util::stream::once(async {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            Err(std::io::Error::other("test stream disconnected"))
+                        }));
+                        Body::from_stream(stream)
+                    }),
+                ),
+        )
+        .await;
+        let error = fetch(&client().unwrap(), &server.origin, "example.com")
+            .await
+            .unwrap_err();
+        assert!(matches!(&error, DynamicError::Request { source, .. } if source.url().is_none()));
+        assert!(!format!("{error:?} {error}").contains(SIGNED_CONTEXT));
+    }
+
+    #[test]
+    fn rejects_done_with_missing_results() {
+        let mut snapshot = SnapshotBuilder::default();
+        snapshot
+            .handle(SseEvent {
+                kind: Some("started".into()),
+                data: r#"{"online_probes":1}"#.into(),
+            })
+            .unwrap();
+        snapshot
+            .handle(SseEvent {
+                kind: Some("done".into()),
+                data: r#"{"status":"done","response_count":1,"online_probes":1}"#.into(),
+            })
+            .unwrap();
+        assert!(matches!(
+            snapshot.finish(),
+            Err(DynamicError::InvalidStream(_))
+        ));
+    }
 
     fn apply(parser: &mut SseParser, builder: &mut SnapshotBuilder, input: &[u8]) {
         for event in parser.push(input).unwrap() {

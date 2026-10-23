@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [master]
+    branches: [master, test/dynamic-refresh]
   pull_request:
     branches: [master]
   workflow_dispatch:
@@ -25,9 +25,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
-          toolchain: 1.94.1
+          toolchain: 1.99.0
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
       - name: Format
@@ -44,15 +44,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
-          toolchain: 1.94.1
+          toolchain: 1.99.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
       - name: Install cargo-audit
         run: cargo install --locked --version 0.22.1 cargo-audit
       - name: Audit dependencies
         run: cargo audit
       - name: Semgrep static analysis
+        if: ${{ !cancelled() }}
         run: |
           docker run --rm \
             --volume "$PWD:/src:ro" --workdir /src \
@@ -62,6 +63,7 @@ jobs:
               --metrics off --error \
               src .github Dockerfile config.example.yaml
       - name: Trivy source scan
+        if: ${{ !cancelled() }}
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: fs
@@ -105,7 +107,7 @@ jobs:
           version: v0.74.0
 
       - name: Log in to GHCR
-        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/test/dynamic-refresh')
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
           registry: ghcr.io
@@ -113,13 +115,19 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Tag and push image
-        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/test/dynamic-refresh')
         shell: bash
         run: |
           IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/cheburcheck-exporter"
 
-          docker tag cheburcheck-exporter:ci "${IMAGE}:latest"
-          docker tag cheburcheck-exporter:ci "${IMAGE}:${GITHUB_SHA}"
+          case "$GITHUB_REF" in
+            refs/heads/master) CHANNEL=latest ;;
+            refs/heads/test/dynamic-refresh) CHANNEL=testing ;;
+            *) exit 1 ;;
+          esac
 
-          docker push "${IMAGE}:latest"
+          docker tag cheburcheck-exporter:ci "${IMAGE}:${GITHUB_SHA}"
+          docker tag cheburcheck-exporter:ci "${IMAGE}:${CHANNEL}"
+
           docker push "${IMAGE}:${GITHUB_SHA}"
+          docker push "${IMAGE}:${CHANNEL}"

@@ -1,4 +1,4 @@
-FROM rust:1.98-bookworm AS builder
+FROM rust:1.99.0-bookworm@sha256:114c7a4425406451c2866b6aafe69fe29b1b298832db1277d411ac73c82d04d6 AS builder
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
@@ -8,7 +8,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --locked --release && cp /build/target/release/cheburcheck-exporter /build/cheburcheck-exporter
 RUN mkdir -p /build/runtime-data /build/runtime-config
 
-FROM gcr.io/distroless/cc-debian13:nonroot@sha256:e792ab3d241a468a4fd7519ddbbebe66b49b5f365771716ea688ad40b6c6f1c2
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:83b9b50586253821cf63ffcec87d3d94265a093ad30da232039af962dd8f4edf
 COPY --from=builder /build/cheburcheck-exporter /usr/local/bin/cheburcheck-exporter
 COPY --from=builder --chown=10001:10001 /build/runtime-data/ /var/lib/cheburcheck-exporter/
 COPY --from=builder /build/runtime-config/ /etc/cheburcheck-exporter/
