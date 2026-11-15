@@ -8,7 +8,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --locked --release && cp /build/target/release/cheburcheck-exporter /build/cheburcheck-exporter
 RUN mkdir -p /build/runtime-data /build/runtime-config
 
-FROM gcr.io/distroless/cc-debian13:nonroot@sha256:83b9b50586253821cf63ffcec87d3d94265a093ad30da232039af962dd8f4edf
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:cb87acc574abe719b6e5c547384defa2f7b1f24af9605d3f618cf852495d8be2
 COPY --from=builder /build/cheburcheck-exporter /usr/local/bin/cheburcheck-exporter
 COPY --from=builder --chown=10001:10001 /build/runtime-data/ /var/lib/cheburcheck-exporter/
 COPY --from=builder /build/runtime-config/ /etc/cheburcheck-exporter/
