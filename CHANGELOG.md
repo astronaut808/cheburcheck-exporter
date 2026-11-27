@@ -5,6 +5,7 @@
 - Появились метрики `cheburcheck_dynamic_probe_cached` и `cheburcheck_api_credits*`. Существующие имена метрик сохранены.
 - Docker builder, CI и локальный toolchain используют Rust 1.100.0.
 - Транзитивная зависимость `url` обновлена до 2.5.9. [Бюллетень RustSec](https://rustsec.org/advisories/RUSTSEC-2026-0592.html)
+- Рантайм основан на Debian 13 Distroless без OpenSSL и zstd. Из прежнего образа переносится только нужная для загрузки бинарника библиотека libgcc с пакетными метаданными и лицензией.
 
 ## Миграция с v0.1.0
 

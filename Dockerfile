@@ -8,7 +8,13 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --locked --release && cp /build/target/release/cheburcheck-exporter /build/cheburcheck-exporter
 RUN mkdir -p /build/runtime-data /build/runtime-config
 
-FROM gcr.io/distroless/cc-debian13:nonroot@sha256:cb87acc574abe719b6e5c547384defa2f7b1f24af9605d3f618cf852495d8be2
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:cb87acc574abe719b6e5c547384defa2f7b1f24af9605d3f618cf852495d8be2 AS gcc-runtime
+
+FROM gcr.io/distroless/base-nossl-debian13:nonroot@sha256:4006ac92504be607b70de01d1f64f38288c69fcd8faa820f6d3aed266ea32ac5
+# Rust links libgcc dynamically. Keep its Debian metadata and copyright in the image.
+COPY --from=gcc-runtime /usr/lib/*-linux-gnu/libgcc_s.so.1 /usr/lib/
+COPY --from=gcc-runtime /var/lib/dpkg/status.d/gcc-14-base /var/lib/dpkg/status.d/libgcc-s1 /var/lib/dpkg/status.d/
+COPY --from=gcc-runtime /usr/share/doc/gcc-14-base/ /usr/share/doc/gcc-14-base/
 COPY --from=builder /build/cheburcheck-exporter /usr/local/bin/cheburcheck-exporter
 COPY --from=builder --chown=10001:10001 /build/runtime-data/ /var/lib/cheburcheck-exporter/
 COPY --from=builder /build/runtime-config/ /etc/cheburcheck-exporter/

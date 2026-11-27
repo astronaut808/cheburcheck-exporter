@@ -33,3 +33,11 @@ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
 CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+## GCC runtime in the container image
+
+The image includes Debian's `libgcc-s1` package library from the pinned
+Distroless GCC stage. Its copyright and license are in
+`/usr/share/doc/gcc-14-base/copyright`.
+
+Corresponding Debian source: https://sources.debian.org/src/gcc-14/14.2.0-19/
