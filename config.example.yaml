@@ -5,7 +5,7 @@ static:
 
 dynamic:
   enabled: false
-  interval: "3h"
+  interval: "6h"
   base_url: "https://cheburcheck.ru"
 
 targets:

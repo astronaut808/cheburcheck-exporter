@@ -81,7 +81,7 @@ pub struct ValidatedConfig {
     pub static_interval: Duration,
     pub dynamic_interval: Duration,
     pub dynamic_enabled: bool,
-    pub dynamic_base_url: String,
+    pub dynamic_base_url: reqwest::Url,
     pub targets: Vec<TargetConfig>,
 }
 
@@ -133,7 +133,7 @@ impl Config {
             static_interval,
             dynamic_interval,
             dynamic_enabled: self.dynamic.enabled,
-            dynamic_base_url: self.dynamic.base_url.trim_end_matches('/').into(),
+            dynamic_base_url: base,
             targets: self.targets,
         })
     }

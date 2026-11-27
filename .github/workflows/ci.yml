@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [master, test/dynamic-refresh]
+    branches: [master, test/dynamic-refresh, test/cheburcheck-api]
   pull_request:
     branches: [master]
   workflow_dispatch:
@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
-          toolchain: 1.99.1
+          toolchain: 1.100.0
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Format
@@ -46,7 +46,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
-          toolchain: 1.99.1
+          toolchain: 1.100.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install cargo-audit
         run: cargo install --locked --version 0.22.1 cargo-audit
@@ -107,7 +107,7 @@ jobs:
           version: v0.74.0
 
       - name: Log in to GHCR
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/test/dynamic-refresh')
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/test/dynamic-refresh' || github.ref == 'refs/heads/test/cheburcheck-api')
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -115,7 +115,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Tag and push image
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/test/dynamic-refresh')
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/test/dynamic-refresh' || github.ref == 'refs/heads/test/cheburcheck-api')
         shell: bash
         run: |
           IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/cheburcheck-exporter"
@@ -123,6 +123,7 @@ jobs:
           case "$GITHUB_REF" in
             refs/heads/master) CHANNEL=latest ;;
             refs/heads/test/dynamic-refresh) CHANNEL=testing ;;
+            refs/heads/test/cheburcheck-api) CHANNEL=testing-api ;;
             *) exit 1 ;;
           esac
 

@@ -30,6 +30,12 @@ impl DynamicState {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct CreditsState {
+    pub last_fetch: Option<(u64, f64)>,
+    pub success: bool,
+}
+
 struct Exposition(BTreeMap<&'static str, Vec<String>>);
 
 impl Exposition {
@@ -104,6 +110,7 @@ pub fn render(
     dynamic_state: &[DynamicState],
     database: &DatabaseSnapshot,
     dynamic_enabled: bool,
+    credits: CreditsState,
 ) -> String {
     let mut out = Exposition::new();
     out.gauge(
@@ -124,6 +131,21 @@ pub fn render(
         &[],
         database.ipv4_addresses,
     );
+    if dynamic_enabled {
+        out.gauge(
+            "cheburcheck_api_credits_fetch_success",
+            &[],
+            u8::from(credits.success),
+        );
+        if let Some((balance, timestamp)) = credits.last_fetch {
+            out.gauge("cheburcheck_api_credits", &[], balance);
+            out.gauge(
+                "cheburcheck_api_credits_last_fetch_timestamp_seconds",
+                &[],
+                timestamp,
+            );
+        }
+    }
 
     for (index, target) in targets.iter().enumerate() {
         let Some(state) = static_state.get(index) else {
@@ -329,6 +351,13 @@ pub fn render(
                     ("provider", probe.provider.as_deref().unwrap_or("")),
                     ("asn", probe.asn.as_deref().unwrap_or("")),
                 ];
+                if let Some(cached) = probe.cached {
+                    out.gauge(
+                        "cheburcheck_dynamic_probe_cached",
+                        &probe_labels,
+                        u8::from(cached),
+                    );
+                }
                 for verdict in &probe.verdicts {
                     out.gauge(
                         "cheburcheck_dynamic_probe_verdict",
@@ -476,6 +505,7 @@ mod tests {
             &[],
             &DatabaseSnapshot::default(),
             false,
+            CreditsState::default(),
         );
         let second = render(
             &target,
@@ -483,6 +513,7 @@ mod tests {
             &[],
             &DatabaseSnapshot::default(),
             false,
+            CreditsState::default(),
         );
         assert!(first.contains("ip=\"1.1.1.1\""));
         assert!(!second.contains("ip=\"1.1.1.1\""));
@@ -515,7 +546,14 @@ mod tests {
             last_success: Some(10.0),
             duration: 0.2,
         };
-        let text = render(&target, &[state], &[], &DatabaseSnapshot::default(), false);
+        let text = render(
+            &target,
+            &[state],
+            &[],
+            &DatabaseSnapshot::default(),
+            false,
+            CreditsState::default(),
+        );
         assert!(
             text.contains("cheburcheck_target_blocked{name=\"vps\",target=\"203.0.113.10\"} 1")
         );
@@ -540,6 +578,7 @@ mod tests {
         }];
         let probe = |id: &str| DynamicProbe {
             probe_id: id.into(),
+            cached: None,
             region: None,
             provider: None,
             asn: None,
@@ -566,6 +605,7 @@ mod tests {
             std::slice::from_ref(&state),
             &DatabaseSnapshot::default(),
             true,
+            CreditsState::default(),
         );
         assert!(failed.contains("probe_id=\"old\""));
         assert!(failed.contains("verdict=\"tspu_block\""));
@@ -587,6 +627,7 @@ mod tests {
             &[state],
             &DatabaseSnapshot::default(),
             true,
+            CreditsState::default(),
         );
         assert!(!replaced.contains("probe_id=\"old\""));
         assert!(replaced.contains("probe_id=\"new\""));

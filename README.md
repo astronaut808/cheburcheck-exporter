@@ -1,95 +1,118 @@
 # cheburcheck-exporter
 
-Small Rust Prometheus exporter for [Cheburcheck](https://github.com/LowderPlay/cheburcheck). It periodically checks configured targets and serves the latest in-memory snapshot at `/metrics`. `/health` returns HTTP 200 while the process is running. There is no database of historical results; Prometheus stores history.
+Независимый Prometheus-экспортер для мониторинга блокировок доменов и IP-адресов. Оригинальный Cheburcheck разработан Иваном Евстратовым (LowderPlay). [Сайт Cheburcheck](https://cheburcheck.ru) · [Исходный проект](https://github.com/LowderPlay/cheburcheck)
 
-## How it works
+Экспортер проверяет цели по локальным спискам и, если включена динамика, получает результаты распределённых сканеров Cheburcheck. Prometheus читает последний снимок из `/metrics` и хранит историю. Запрос метрик не запускает проверку.
 
-Static checks use Cheburcheck's original `querying::Checker` locally. Dynamic checks, when enabled, call the public Cheburcheck API and stream responses from distributed probes. Prometheus scrapes the current snapshot; a scrape never starts a check.
+## Быстрый запуск без API-токена
 
-The dependency is pinned to Cheburcheck commit [`6bf1fb4db2470bd67b17461784105868e88b71c9`](https://github.com/LowderPlay/cheburcheck/tree/6bf1fb4db2470bd67b17461784105868e88b71c9) in `Cargo.toml` and `Cargo.lock`. The upstream license is BSD-3-Clause; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-
-## Static checks
-
-Targets can be a domain, IPv4 address, IPv6 address, IPv4 subnet (`/8` or longer), IPv6 subnet (`/32` or longer), or ASN (`AS13335`), matching upstream `Target`. Targets are not ports or URLs. The default check interval is five minutes. The exporter downloads the same RKN, CDN and GeoIP sources as `querying`; it does not contact `cheburcheck.ru` for static checks.
-
-Downloaded databases are cached in `/var/lib/cheburcheck-exporter` in the container. The Compose bind mount at `./data` preserves them across restarts. Databases refresh every six hours; failed refreshes retry after five minutes and retain the last valid in-memory data. Before the first successful cache load or download, target checks wait so missing databases cannot look like a clear verdict.
-
-## Dynamic TSPU checks
-
-Dynamic checks are **disabled by default**. Set `dynamic.enabled: true` to query `GET /api/v1/check?target=...`, then stream `GET /api/v1/probe/<context>` via SSE. The returned context is forwarded as an opaque path segment: both current signed contexts and legacy UUIDs are supported. The upstream server validates the signature; the exporter does not decode the token or expose it in metrics or request errors. Redirects are rejected. A validated `done` event completes the check even if the SSE connection stays open.
-
-Results preserve each responding probe's original verdicts, including `tspu_block`, `cdn_block`, and future verdicts reported by upstream. `cdn_block` is the remote probe's classification; the local static CDN list match remains a separate metric. The exporter processes targets sequentially, spaces requests by at least 15 seconds and pauses 15 minutes after HTTP 429. The default interval is three hours, matching the upstream probe cache's default TTL; shorter intervals are rejected.
-
-Dynamic probing supports domains and public IPv4/IPv6 targets only. Upstream rejects subnet and ASN probes, and IP probes may be unavailable if its traceroute feature is disabled. Static checks for these targets continue. **Do not use dynamic mode for bulk scanning.** Public API defaults are 30 static requests/min/IP and 5 probe requests/min/IP; the upstream operator may change these limits. Failed dynamic fetches set `cheburcheck_dynamic_check_success` to 0 and retain the last successful probe snapshot.
-
-`cheburcheck_dynamic_last_fetch_timestamp_seconds` is when this exporter received the response. It is **not** the time a remote probe measured the target: upstream can return a cached response without a measurement timestamp.
-
-## Configuration
-
-Copy [config.example.yaml](config.example.yaml) to `config.yaml` and edit targets. `listen` defaults to `0.0.0.0:10056`; `static.interval` defaults to `5m`. Names must be unique, and configuration accepts 1–20 targets. To use a different file, set `CHEBURCHECK_EXPORTER_CONFIG` to its path.
-
-```yaml
-listen: "0.0.0.0:10056"
-static:
-  interval: "5m"
-dynamic:
-  enabled: false
-  interval: "3h"
-  base_url: "https://cheburcheck.ru"
-targets:
-  - name: "vps"
-    target: "203.0.113.10"
-  - name: "provider"
-    target: "AS13335"
-```
-
-## Docker Compose
+Нужны Docker и Docker Compose v2. Скопируйте `compose.yaml` и `config.example.yaml` из выбранного выпуска. При ограниченном доступе к пакету сначала выполните `docker login ghcr.io` с учётными данными, которым разрешено чтение пакета.
 
 ```sh
 cp config.example.yaml config.yaml
+mkdir -p data
+sudo chown 10001:10001 data
 docker compose up -d
 curl -fsS http://localhost:10056/health
 curl -fsS http://localhost:10056/metrics
 ```
 
-The default Compose file pulls the public image from GHCR. To build the image locally instead, run `docker compose -f compose.build.yaml up -d --build`. Both files run one container and bind mount `./data` for downloaded databases. The image uses a pinned, minimal distroless runtime, runs as an unprivileged user and checks `/health` internally.
+Замените демонстрационные цели в `config.yaml` на свои. Имена должны быть уникальными. Допустимо от 1 до 20 целей. Статический режим принимает домены, IPv4, IPv6, IPv4-подсети от `/8`, IPv6-подсети от `/32` и ASN в формате `AS<номер>`. Указывайте адрес или домен без порта и схемы URL.
 
-Set `CHEBURCHECK_EXPORTER_IMAGE` to select a specific image tag without editing Compose. For an image already built or loaded on this host, use `CHEBURCHECK_EXPORTER_IMAGE=cheburcheck-exporter:local docker compose up -d --pull never`. Omit `--pull never` when selecting a published GHCR tag.
+Контейнер работает от UID/GID `10001:10001`. Каталог `./data` должен быть доступен ему для записи. По умолчанию Compose открывает порт `10056` на всех интерфейсах. Если Prometheus запущен на том же хосте, можно поменять проброс порта на `127.0.0.1:10056:10056`. Метрики содержат имена и адреса целей.
 
-## Development and CI
+Для локальной сборки используйте `docker compose -f compose.build.yaml up -d --build`. Compose подключает `./config.yaml` только для чтения. При запуске бинарника вне контейнера путь к конфигурации можно задать через `CHEBURCHECK_EXPORTER_CONFIG`.
 
-The project toolchain, CI, and Docker builder use Rust 1.99. Run the same checks locally with `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets --all-features -- -D warnings`, and `cargo test --locked --all-targets`. The regression tests run against local HTTP fixtures, covering signed contexts, legacy UUIDs, `cdn_block` metrics, terminal SSE events, rejected redirects, rate limits, expired contexts, and redacted network errors. GitHub Actions runs these checks for pushes and pull requests to `master`, audits dependencies, scans source with Semgrep and Trivy, builds the Docker image, verifies its HTTP endpoints, and scans the image with Trivy. Security scans also run weekly. Dependabot opens weekly updates for Cargo, GitHub Actions and Docker dependencies. After a successful push to `master`, CI publishes `latest` and a commit SHA tag to GHCR.
+## Статические проверки
 
-Pushes to `test/dynamic-refresh` run the same checks and publish `testing` and a commit SHA tag after they pass. Only `master` publishes `latest`. To try the test build with the repository Compose file, run `CHEBURCHECK_EXPORTER_IMAGE=ghcr.io/astronaut808/cheburcheck-exporter:testing docker compose up -d cheburcheck-exporter`. For an existing Compose file with a hardcoded image, change only the exporter image tag to `testing`, then pull and recreate that service. Use the commit SHA tag to keep a specific tested build.
+Каждые пять минут модуль `querying::Checker` проверяет цели по локальным данным RKN, CDN и GeoIP. Кэш в `./data` сохраняется между перезапусками. Экспортер обновляет базы каждые шесть часов, при сбое сохраняет последние валидные данные и повторяет загрузку через пять минут. До первой успешной загрузки или чтения кэша проверки ждут данные.
 
-The local `config.yaml` is ignored by Git. Keep personal targets there; `config.example.yaml` contains documentation addresses only.
+Эта часть работает без токена и не вызывает `/check` или `/probe` публичного API. Используется `querying` из зафиксированного [коммита Cheburcheck](https://github.com/LowderPlay/cheburcheck/tree/6bf1fb4db2470bd67b17461784105868e88b71c9).
 
-## Prometheus configuration
+## Динамические проверки
+
+Динамика по умолчанию выключена. Для работы с публичными сканерами подайте заявку администратору Cheburcheck. Условия выдачи и доступные лимиты уточняйте у оператора сервиса. [Официальная форма заявки](https://forms.gle/LSPcAV5n3CrdQLMP6) · [Документация авторизации](https://cheburcheck.ru/kb/api#authorization)
+
+В `config.yaml` оставьте существующий раздел `targets` и задайте интервалы. При четырёх целях и интервале `6h` это около 16 запросов `/probe` в сутки при непрерывной работе, плюс запросы `/check` и один `/credits` на цикл. Допустимый минимум и значение по умолчанию при пропущенном `dynamic.interval` — `3h`.
+
+```yaml
+static:
+  interval: "5m"
+dynamic:
+  enabled: true
+  interval: "6h"
+  base_url: "https://cheburcheck.ru"
+```
+
+### Подключение токена
+
+Скопируйте [compose.dynamic.yaml](compose.dynamic.yaml) рядом с основным Compose-файлом. На Linux с обычным Docker импортируйте уже полученный токен из защищённого файла. В команде меняется только путь к этому файлу. Для rootless Docker или user namespace подберите владельца файла по отображению UID контейнера.
+
+```sh
+sudo install -d -m 0700 -o root -g root ./secrets
+sudo install -m 0400 -o 10001 -g 10001 /path/to/private-token-file ./secrets/cheburcheck_api_token
+docker compose -f compose.yaml -f compose.dynamic.yaml up -d cheburcheck-exporter
+```
+
+Для другого пути задайте `CHEBURCHECK_API_TOKEN_HOST_FILE` при запуске Compose. Экспортер смотрит на `CHEBURCHECK_API_TOKEN_FILE` внутри контейнера. При запуске с менеджером секретов можно вместо файла передать `CHEBURCHECK_API_TOKEN` через окружение процесса. Указывайте ровно один источник. Экспортер убирает внешние пробелы и завершающий перевод строки. При пустом, неверном или недоступном источнике он оставляет статический мониторинг активным и пишет причину в журнал. После замены файла перезапустите контейнер. При изменении окружения пересоздайте его. Храните секрет вне YAML, командной строки и Git.
+
+`dynamic.base_url` задаёт доверенный HTTPS origin. Экспортер отправляет Bearer только этому origin в `/probe/<id>` и `/credits`. Он получает подписанный контекст через открытый `/check`, использует его целиком и читает SSE до `done`. HTTP-редиректы отклоняются. Сканеры поддерживают домены и отдельные публичные IP, если проверка такого адреса доступна у оператора.
+
+### Ошибки и кредиты
+
+| Симптом | Действие |
+| --- | --- |
+| `dynamic checks unavailable` | Проверьте наличие одного источника токена, права на файл и HTTPS в `dynamic.base_url`. |
+| `401` от `/credits` или `/probe` | Проверьте действительность токена и замените просроченный или отозванный. Для `/probe` код также может означать, что API отклонил подписанный контекст. Если баланс только что прочитан успешно, экспортер продолжит цикл для остальных целей. |
+| `403` от `/probe` | Проверьте доступ токена к сканерам и допустимость цели. |
+| `429` | Проверьте баланс и лимиты, включая использование того же ключа другими клиентами. При необходимости увеличьте интервал. Экспортер пропускает остаток цикла и ждёт следующий плановый запуск. |
+| `done` с меньшим числом ответов | Часть сканеров не успела ответить. Сравните `responded_probes` и `online_probes`. |
+
+При положительном балансе допущенный запрос `/probe` расходует один кредит, в том числе при ответе из кэша. При нуле действует отдельный лимит оператора. `/credits` работает при нулевом балансе и не расходует его. Экспортер опрашивает баланс перед циклом, а цели проверяет последовательно с паузой между проверками. Доступные квоты зависят от сервиса и ключа. [Документация API](https://cheburcheck.ru/kb/api) · [Обработка лимитов в Cheburcheck](https://github.com/LowderPlay/cheburcheck/blob/4de934639c71b46ef432d3d5e181d277e009e830/website/src/api/rate_limit.rs)
+
+## Prometheus
+
+Если Prometheus запущен на другом хосте, подставьте доступный с него адрес экспортера.
 
 ```yaml
 scrape_configs:
   - job_name: cheburcheck
     static_configs:
-      - targets: ["192.168.1.102:10056"]
+      - targets: ["exporter.example.com:10056"]
 ```
 
-## Metrics
+- `cheburcheck_database_update_success` и `cheburcheck_database_last_update_timestamp_seconds` показывают результат последнего обновления локальных баз и время последнего успеха. `cheburcheck_database_ipv4_addresses` содержит суммарный размер IPv4-списков RKN и CDN в адресах.
+- `cheburcheck_target_check_success` показывает, удалась ли локальная проверка. `cheburcheck_target_blocked` и метрики RKN/CDN отражают совпадения по спискам. Метрики `*_info` показывают тип цели, IP, префиксы и доступные географические и сетевые данные.
+- `cheburcheck_dynamic_check_success` равна `0` при сбое, пропуске из-за лимита или до первого завершённого запроса. При сбое старый успешный снимок сохраняется. Давность его получения можно проверить запросом `time() - cheburcheck_dynamic_last_fetch_timestamp_seconds`. Время получения снимка измеряет экспортер. Время измерения на сканере API не сообщает.
+- `cheburcheck_dynamic_probe_cached` равна `1` для кэшированного результата, `0` для нового и отсутствует, если API не прислал поле `cached`.
+- `cheburcheck_dynamic_probe_verdict` сохраняет все признаки сканера, а `cheburcheck_dynamic_verdict_count` суммирует их по цели. В одном ответе `ok` может соседствовать с блокирующим вердиктом. Проверяйте конкретный признак, например `cheburcheck_dynamic_verdict_count{verdict="tspu_block"} > 0`. Динамический `cdn_block` и статическое совпадение со списком CDN измеряют разные вещи.
+- `cheburcheck_api_credits` содержит баланс ключа на момент опроса, без меток цели. При сбое `cheburcheck_api_credits_fetch_success` становится `0`, а баланс и `cheburcheck_api_credits_last_fetch_timestamp_seconds` сохраняются до следующего успешного опроса. До первого успешного опроса баланс отсутствует.
 
-- `cheburcheck_target_check_success` distinguishes failed local checks from a clear verdict. `cheburcheck_target_blocked`, RKN and CDN flags, counts and info metrics reflect the last successful `querying::Check`.
-- `cheburcheck_target_info` includes the target type and available GeoIP country, ASN and organisation. Current resolved IPs, blocked subnets, CDN networks, PTR records and ASN prefixes use info metrics.
-- `cheburcheck_database_update_success`, `cheburcheck_database_last_update_timestamp_seconds`, `cheburcheck_database_domains` and `cheburcheck_database_ipv4_addresses` describe the local source data. The last value is upstream's combined RKN/CDN IPv4 address count; upstream does not expose the number of network entries.
-- `cheburcheck_dynamic_probe_verdict` exposes every verdict per probe; `cheburcheck_dynamic_verdict_count` sums probes by verdict. Per-probe hop, host result and DNS metrics are present when supplied by the API.
+`/health` сообщает о работоспособности HTTP-сервера экспортера. Для контроля данных используйте метрики успешности и давности. Экспортер проверяет списки блокировок и интерпретирует ответы внешних сканеров. Для измерения доступности HTTP, TCP или ICMP нужен отдельный мониторинг.
 
-Metrics are rendered from the current snapshot. After a successful refresh, labels for old IPs, subnets and probes disappear. Error text and raw JSON are never metric labels.
+## Обновление и откат
 
-## Limitations
+В существующем каталоге Compose сохраните `config.yaml`, каталог `data` и ссылку на прежний образ. Чтобы узнать digest запущенного образа, выполните:
 
-Static `blocked` follows upstream list matching and does not itself detect TSPU. Dynamic probing relies on the public Cheburcheck infrastructure and may return `uncertain`, zero probes, rate limits or errors. The local checker samples subnets and limits ASN prefix resolution according to upstream behavior. `/health` indicates process liveness, not source freshness; use the database and check success metrics for that. This exporter performs no HTTP, ICMP or TCP availability checks of targets.
+```sh
+old_image_id="$(docker inspect -f '{{.Image}}' cheburcheck-exporter)"
+docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$old_image_id"
+```
 
-## Upstream Cheburcheck
+В основном Compose уже есть переменная `CHEBURCHECK_EXPORTER_IMAGE`. Если в вашей копии образ указан жёстко, поменяйте только поле `image`. Подставьте digest из PR для тестового образа или из стабильного выпуска:
 
-The dynamic client was checked against upstream `website-v1.5.4` on 2026-10-24. The local `querying` library remains pinned to the commit above because its source has not changed in those upstream updates. [FAQ](https://cheburcheck.ru/kb/faq) explains static sources, and [dynamic probing](https://cheburcheck.ru/kb/probing) explains distributed measurements. A running public server can override the rate/cache defaults from upstream source.
+```sh
+export CHEBURCHECK_EXPORTER_IMAGE='ghcr.io/astronaut808/cheburcheck-exporter@sha256:<digest>'
+docker compose pull cheburcheck-exporter
+docker compose up -d cheburcheck-exporter
+curl -fsS http://localhost:10056/health
+curl -fsS http://localhost:10056/metrics
+```
 
-## License
+До получения ключа установите `dynamic.enabled: false`. При подключении токена добавьте `-f compose.yaml -f compose.dynamic.yaml` к командам Compose. Для отката верните прежний digest и восстановите настройки из сохранённой копии `config.yaml`. Повторите `pull` и `up` с файлами Compose, которые использовались до обновления. Если прежний образ был собран локально и у него нет digest из реестра, присвойте сохранённому ID локальный тег, выберите его через `CHEBURCHECK_EXPORTER_IMAGE` и запустите `docker compose up -d --pull never cheburcheck-exporter`.
 
-BSD-3-Clause. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+## Разработка и лицензия
+
+Docker builder, CI и `rust-toolchain.toml` используют Rust 1.100.0. Локальные HTTP/SSE-тесты не используют токен сервиса. CI проверяет Rust, зависимости и исходники, собирает Linux amd64, проверяет `/health` и `/metrics` и сканирует образ. Из ветки `test/cheburcheck-api` проверенный образ публикуется под `testing-api` и полным SHA коммита. Дальнейшие шаги для стабильной публикации описаны в [заметках к выпуску](CHANGELOG.md).
+
+Лицензия BSD-3-Clause. Уведомления для оригинального Cheburcheck и экспортера включены в образ. [LICENSE](LICENSE) · [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
