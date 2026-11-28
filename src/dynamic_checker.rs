@@ -5,7 +5,15 @@ use reqwest::{
 };
 use serde::Deserialize;
 use serde_json::Value;
-use std::{collections::HashSet, env, ffi::OsString, fs::File, io::Read, time::Duration};
+use std::{
+    collections::HashSet,
+    env,
+    ffi::OsString,
+    fs::{self, File},
+    io::Read,
+    path::Path,
+    time::Duration,
+};
 use thiserror::Error;
 
 const MAX_SSE_LINE_BYTES: usize = 64 * 1024;
@@ -139,14 +147,15 @@ pub struct DynamicClient {
 }
 
 impl DynamicClient {
-    pub fn new(origin: Url) -> Result<Self, DynamicError> {
+    pub async fn new(origin: Url) -> Result<Self, DynamicError> {
         if origin.scheme() != "https" {
             return Err(DynamicError::InsecureOrigin);
         }
         let authorization = load_authorization(
             env::var_os("CHEBURCHECK_API_TOKEN"),
             env::var_os("CHEBURCHECK_API_TOKEN_FILE"),
-        )?;
+        )
+        .await?;
         let http = client(true).map_err(|source| DynamicError::Request {
             endpoint: "client initialization",
             source: source.without_url(),
@@ -204,7 +213,7 @@ impl DynamicClient {
     }
 }
 
-fn load_authorization(
+async fn load_authorization(
     token: Option<OsString>,
     file: Option<OsString>,
 ) -> Result<HeaderValue, DynamicError> {
@@ -215,20 +224,41 @@ fn load_authorization(
             .into_string()
             .map_err(|_| DynamicError::InvalidToken)?,
         (None, Some(path)) => {
-            let mut value = String::new();
-            File::open(path)
-                .and_then(|file| {
-                    file.take((MAX_TOKEN_BYTES + 3) as u64)
-                        .read_to_string(&mut value)
-                })
-                .map_err(|_| DynamicError::UnreadableTokenFile)?;
-            if value.len() > MAX_TOKEN_BYTES + 2 {
-                return Err(DynamicError::InvalidToken);
-            }
-            value
+            tokio::task::spawn_blocking(move || read_token_file(Path::new(&path)))
+                .await
+                .map_err(|_| DynamicError::UnreadableTokenFile)??
         }
     };
     bearer_header(value.trim_ascii())
+}
+
+fn read_token_file(path: &Path) -> Result<String, DynamicError> {
+    if !fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+        return Err(DynamicError::UnreadableTokenFile);
+    }
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A FIFO swapped in after metadata() must not block open().
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .map_err(|_| DynamicError::UnreadableTokenFile)?;
+    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return Err(DynamicError::UnreadableTokenFile);
+    }
+
+    let mut value = String::new();
+    file.take((MAX_TOKEN_BYTES + 3) as u64)
+        .read_to_string(&mut value)
+        .map_err(|_| DynamicError::UnreadableTokenFile)?;
+    if value.len() > MAX_TOKEN_BYTES + 2 {
+        return Err(DynamicError::InvalidToken);
+    }
+    Ok(value)
 }
 
 fn bearer_header(token: &str) -> Result<HeaderValue, DynamicError> {
@@ -699,40 +729,55 @@ mod tests {
         TestServer { origin, task }
     }
 
-    #[test]
-    fn token_sources_fail_closed_and_hide_values() {
+    #[tokio::test]
+    async fn token_sources_fail_closed_and_hide_values() {
         assert!(matches!(
-            load_authorization(None, None),
+            load_authorization(None, None).await,
             Err(DynamicError::MissingToken)
         ));
         assert!(matches!(
-            load_authorization(Some("".into()), Some("".into())),
+            load_authorization(Some("".into()), Some("".into())).await,
             Err(DynamicError::ConflictingTokenSources)
         ));
         assert!(matches!(
-            load_authorization(None, Some("".into())),
+            load_authorization(None, Some("".into())).await,
             Err(DynamicError::UnreadableTokenFile)
         ));
         for token in ["", " \r\n ", "fake\r\nX-Injection: example", "токен"] {
             assert!(matches!(
-                load_authorization(Some(token.into()), None),
+                load_authorization(Some(token.into()), None).await,
                 Err(DynamicError::InvalidToken)
             ));
         }
-        let value = load_authorization(Some(FIXTURE_TOKEN.into()), None).unwrap();
+        let value = load_authorization(Some(FIXTURE_TOKEN.into()), None)
+            .await
+            .unwrap();
         assert!(value.is_sensitive());
         assert!(!format!("{value:?}").contains(FIXTURE_TOKEN));
         assert!(matches!(
-            DynamicClient::new(Url::parse("http://example.com").unwrap()),
+            DynamicClient::new(Url::parse("http://example.com").unwrap()).await,
             Err(DynamicError::InsecureOrigin)
         ));
     }
 
-    #[test]
-    fn token_file_accepts_a_trailing_newline() {
+    #[tokio::test]
+    async fn token_file_accepts_a_trailing_newline() {
         let token_path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/api-token.txt");
-        let value = load_authorization(None, Some(token_path.into()));
+        let value = load_authorization(None, Some(token_path.into())).await;
         assert_eq!(value.unwrap(), bearer_header(FIXTURE_TOKEN).unwrap());
+    }
+
+    #[tokio::test]
+    async fn token_file_rejects_non_regular_paths() {
+        assert!(matches!(
+            load_authorization(None, Some(env!("CARGO_MANIFEST_DIR").into())).await,
+            Err(DynamicError::UnreadableTokenFile)
+        ));
+        #[cfg(unix)]
+        assert!(matches!(
+            load_authorization(None, Some("/dev/zero".into())).await,
+            Err(DynamicError::UnreadableTokenFile)
+        ));
     }
 
     #[test]

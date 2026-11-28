@@ -170,7 +170,7 @@ async fn run_dynamic_loop(config: ValidatedConfig, state: Arc<AppState>) {
     if targets.is_empty() {
         return;
     }
-    let client = match DynamicClient::new(config.dynamic_base_url) {
+    let client = match DynamicClient::new(config.dynamic_base_url).await {
         Ok(client) => client,
         Err(error) => {
             tracing::warn!(%error, "dynamic checks unavailable");
