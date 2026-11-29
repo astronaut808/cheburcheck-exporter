@@ -18,6 +18,8 @@ docker compose up -d
 
 Метрики доступны на `http://localhost:10056/metrics`.
 
+Для динамики заполните `CHEBURCHECK_API_TOKEN` в `.env` по образцу `.env.example` и запустите тот же Compose. [Где получить токен](docs/dynamic-checks.md)
+
 ## Документация
 
 - [Установка и статические проверки](docs/installation.md)

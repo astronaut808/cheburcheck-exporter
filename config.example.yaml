@@ -4,7 +4,6 @@ static:
   interval: "5m"
 
 dynamic:
-  enabled: false
   interval: "6h"
   base_url: "https://cheburcheck.ru"
 

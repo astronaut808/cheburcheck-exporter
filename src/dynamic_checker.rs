@@ -20,8 +20,16 @@ const MAX_SSE_LINE_BYTES: usize = 64 * 1024;
 const MAX_SSE_EVENT_BYTES: usize = 1024 * 1024;
 const MAX_CHECK_CONTEXT_BYTES: usize = 4096;
 const MAX_TOKEN_BYTES: usize = 512;
+const TOKEN_ENV: &str = "CHEBURCHECK_API_TOKEN";
+const TOKEN_FILE_ENV: &str = "CHEBURCHECK_API_TOKEN_FILE";
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const STREAM_TOTAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+pub fn token_source_configured() -> bool {
+    [TOKEN_ENV, TOKEN_FILE_ENV]
+        .into_iter()
+        .any(|name| env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DynamicSnapshot {
@@ -151,11 +159,8 @@ impl DynamicClient {
         if origin.scheme() != "https" {
             return Err(DynamicError::InsecureOrigin);
         }
-        let authorization = load_authorization(
-            env::var_os("CHEBURCHECK_API_TOKEN"),
-            env::var_os("CHEBURCHECK_API_TOKEN_FILE"),
-        )
-        .await?;
+        let authorization =
+            load_authorization(env::var_os(TOKEN_ENV), env::var_os(TOKEN_FILE_ENV)).await?;
         let http = client(true).map_err(|source| DynamicError::Request {
             endpoint: "client initialization",
             source: source.without_url(),

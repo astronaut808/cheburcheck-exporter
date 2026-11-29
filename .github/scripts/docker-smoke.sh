@@ -4,9 +4,11 @@ set -euo pipefail
 image="${1:?usage: docker-smoke.sh IMAGE}"
 container="cheburcheck-smoke-${GITHUB_RUN_ID:-$$}"
 work_dir="$(mktemp -d)"
-compose=(docker compose --project-name "$container" --project-directory "$work_dir"
-  -f "$PWD/compose.yaml" -f "$PWD/compose.dynamic.yaml")
+compose_base=(docker compose --project-name "$container" --project-directory "$work_dir"
+  --env-file "$work_dir/.env" -f "$PWD/compose.yaml")
+compose=("${compose_base[@]}" -f "$PWD/compose.dynamic.yaml")
 export CHEBURCHECK_EXPORTER_IMAGE="$image"
+unset CHEBURCHECK_API_TOKEN
 
 cleanup() {
   status=$?
@@ -18,25 +20,29 @@ cleanup() {
 }
 trap cleanup EXIT
 
-sed 's/^  enabled: false$/  enabled: true/' config.example.yaml > "$work_dir/config.yaml"
+sed 's|https://cheburcheck.ru|https://127.0.0.1:1|' config.example.yaml > "$work_dir/config.yaml"
+grep -Fxq '  base_url: "https://127.0.0.1:1"' "$work_dir/config.yaml"
 chmod 0644 "$work_dir/config.yaml"
+printf 'CHEBURCHECK_API_TOKEN=synthetic-compose-token\n' > "$work_dir/.env"
+"${compose_base[@]}" config | grep -E '^[[:space:]]+CHEBURCHECK_API_TOKEN: "?synthetic-compose-token"?$' >/dev/null
 
-check_unavailable_token() {
-  local endpoint port metrics
-  export CHEBURCHECK_API_TOKEN_HOST_DIR="$1"
-  "${compose[@]}" run --detach --no-deps --pull never \
+check_dynamic_startup() {
+  local expected_log="$1" endpoint port metrics
+  shift
+  "$@" run --detach --no-deps --pull never \
+    --env NO_PROXY=127.0.0.1 --env no_proxy=127.0.0.1 \
     --name "$container" --publish 127.0.0.1::10056 cheburcheck-exporter >/dev/null
 
   endpoint="$(docker port "$container" 10056/tcp)"
   port="${endpoint##*:}"
   for _ in {1..30}; do
     if curl --fail --silent --max-time 2 "http://127.0.0.1:$port/health" >/dev/null &&
-      docker logs "$container" 2>&1 | grep -F 'cannot read CHEBURCHECK_API_TOKEN_FILE' >/dev/null; then
+      docker logs "$container" 2>&1 | grep -F "$expected_log" >/dev/null; then
       break
     fi
     sleep 1
   done
-  docker logs "$container" 2>&1 | grep -F 'cannot read CHEBURCHECK_API_TOKEN_FILE' >/dev/null
+  docker logs "$container" 2>&1 | grep -F "$expected_log" >/dev/null
   curl --fail --silent --show-error --max-time 5 "http://127.0.0.1:$port/health" >/dev/null
   metrics="$(curl --fail --silent --show-error --max-time 5 "http://127.0.0.1:$port/metrics")"
   grep -q '^cheburcheck_target_check_success{' <<<"$metrics"
@@ -44,8 +50,11 @@ check_unavailable_token() {
   docker rm --force "$container" >/dev/null
 }
 
-check_unavailable_token "$work_dir/absent"
+check_dynamic_startup 'API credit balance refresh failed' "${compose_base[@]}"
+export CHEBURCHECK_API_TOKEN_HOST_DIR="$work_dir/absent"
+check_dynamic_startup 'cannot read CHEBURCHECK_API_TOKEN_FILE' "${compose[@]}"
 mkdir -m 0755 "$work_dir/fifo"
 mkfifo -m 0644 "$work_dir/fifo/cheburcheck_api_token"
-check_unavailable_token "$work_dir/fifo"
+export CHEBURCHECK_API_TOKEN_HOST_DIR="$work_dir/fifo"
+check_dynamic_startup 'cannot read CHEBURCHECK_API_TOKEN_FILE' "${compose[@]}"
 echo "Docker smoke passed"

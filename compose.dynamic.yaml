@@ -1,6 +1,7 @@
 services:
   cheburcheck-exporter:
     environment:
+      CHEBURCHECK_API_TOKEN: !reset null
       CHEBURCHECK_API_TOKEN_FILE: /run/secrets/cheburcheck_api_token
     volumes:
       - type: bind

@@ -31,7 +31,7 @@ pub struct StaticConfig {
 #[serde(deny_unknown_fields)]
 pub struct DynamicConfig {
     #[serde(default)]
-    pub enabled: bool,
+    pub enabled: Option<bool>,
     #[serde(default = "default_dynamic_interval")]
     pub interval: String,
     #[serde(default = "default_base_url")]
@@ -56,7 +56,7 @@ impl Default for StaticConfig {
 impl Default for DynamicConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: None,
             interval: default_dynamic_interval(),
             base_url: default_base_url(),
         }
@@ -89,17 +89,18 @@ impl Config {
     pub fn load(path: &Path) -> Result<ValidatedConfig, String> {
         let text = fs::read_to_string(path).map_err(|e| format!("config read: {e}"))?;
         let parsed: Self = serde_yaml::from_str(&text).map_err(|e| format!("config parse: {e}"))?;
-        parsed.validate()
+        parsed.validate(crate::dynamic_checker::token_source_configured())
     }
 
-    pub fn validate(self) -> Result<ValidatedConfig, String> {
+    fn validate(self, token_configured: bool) -> Result<ValidatedConfig, String> {
         let listen = self
             .listen
             .parse()
             .map_err(|e| format!("invalid listen: {e}"))?;
         let static_interval = parse_interval(&self.r#static.interval)?;
         let dynamic_interval = parse_interval(&self.dynamic.interval)?;
-        if self.dynamic.enabled && dynamic_interval < Duration::from_secs(3 * 60 * 60) {
+        let dynamic_enabled = self.dynamic.enabled.unwrap_or(token_configured);
+        if dynamic_enabled && dynamic_interval < Duration::from_secs(3 * 60 * 60) {
             return Err("dynamic interval must be at least 3h (upstream cache TTL)".into());
         }
         let base = reqwest::Url::parse(&self.dynamic.base_url)
@@ -132,7 +133,7 @@ impl Config {
             listen,
             static_interval,
             dynamic_interval,
-            dynamic_enabled: self.dynamic.enabled,
+            dynamic_enabled,
             dynamic_base_url: base,
             targets: self.targets,
         })
@@ -206,7 +207,7 @@ mod tests {
         let config: Config = serde_yaml::from_str(
             "listen: '127.0.0.1:10056'\nstatic:\n  interval: 5m\ndynamic:\n  enabled: true\n  interval: 3h\n  base_url: https://cheburcheck.ru\ntargets:\n  - name: vps\n    target: 1.1.1.1\n",
         ).unwrap();
-        let validated = config.validate().unwrap();
+        let validated = config.validate(false).unwrap();
         assert_eq!(validated.targets.len(), 1);
         assert!(validated.dynamic_enabled);
         assert_eq!(validated.static_interval, Duration::from_secs(300));
@@ -215,7 +216,23 @@ mod tests {
     fn rejects_ports_and_short_interval() {
         assert!(validate_target("1.2.3.4:443").is_err());
         let config: Config = serde_yaml::from_str("dynamic:\n  enabled: true\n  interval: 5m\ntargets:\n  - name: x\n    target: 1.1.1.1\n").unwrap();
-        assert!(config.validate().is_err());
+        assert!(config.validate(false).is_err());
+    }
+
+    #[test]
+    fn token_enables_dynamic_checks_unless_disabled_explicitly() {
+        let example = include_str!("../config.example.yaml");
+        let validate = |yaml: &str, token_configured| {
+            serde_yaml::from_str::<Config>(yaml)
+                .unwrap()
+                .validate(token_configured)
+                .unwrap()
+                .dynamic_enabled
+        };
+        assert!(!validate(example, false));
+        assert!(validate(example, true));
+        let disabled = example.replace("dynamic:\n", "dynamic:\n  enabled: false\n");
+        assert!(!validate(&disabled, true));
     }
 
     #[test]
