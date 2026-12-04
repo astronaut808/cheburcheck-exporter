@@ -41,3 +41,11 @@ Distroless GCC stage. Its copyright and license are in
 `/usr/share/doc/gcc-14-base/copyright`.
 
 Corresponding Debian source: https://sources.debian.org/src/gcc-14/14.2.0-19/
+
+## Rust dependencies and standard library in the container image
+
+The image includes notices from the locked Rust dependency graph used by its
+builder. See `/usr/share/doc/cheburcheck-exporter/rust-licenses/inventory.tsv`
+for package names, versions, license expressions and sources. The same directory
+includes the original license and copyright files and the Rust standard
+library's `COPYRIGHT-library.html` from the pinned toolchain.

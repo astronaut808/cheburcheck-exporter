@@ -8,6 +8,8 @@ use std::{
     time::Duration,
 };
 
+pub const MIN_DYNAMIC_INTERVAL: Duration = Duration::from_secs(3 * 60 * 60);
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -100,7 +102,7 @@ impl Config {
         let static_interval = parse_interval(&self.r#static.interval)?;
         let dynamic_interval = parse_interval(&self.dynamic.interval)?;
         let dynamic_enabled = self.dynamic.enabled.unwrap_or(token_configured);
-        if dynamic_enabled && dynamic_interval < Duration::from_secs(3 * 60 * 60) {
+        if self.dynamic.enabled == Some(true) && dynamic_interval < MIN_DYNAMIC_INTERVAL {
             return Err("dynamic interval must be at least 3h (upstream cache TTL)".into());
         }
         let base = reqwest::Url::parse(&self.dynamic.base_url)
@@ -233,6 +235,16 @@ mod tests {
         assert!(validate(example, true));
         let disabled = example.replace("dynamic:\n", "dynamic:\n  enabled: false\n");
         assert!(!validate(&disabled, true));
+    }
+
+    #[test]
+    fn token_keeps_old_static_config_with_short_dynamic_interval_loadable() {
+        let example = include_str!("../config.example.yaml");
+        let legacy = example.replace("interval: \"6h\"", "interval: \"5m\"");
+        let config: Config = serde_yaml::from_str(&legacy).unwrap();
+        let validated = config.validate(true).unwrap();
+        assert!(validated.dynamic_interval < MIN_DYNAMIC_INTERVAL);
+        assert_eq!(validated.static_interval, Duration::from_secs(300));
     }
 
     #[test]

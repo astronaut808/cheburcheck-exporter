@@ -16,4 +16,4 @@ CI проверяет Rust, зависимости и исходники, соб
 
 ## Лицензия
 
-Лицензия BSD-3-Clause. Уведомления для оригинального Cheburcheck и экспортера включены в образ. [LICENSE](../LICENSE) · [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)
+Лицензия экспортера — BSD-3-Clause. Образ содержит уведомления экспортера, оригинального Cheburcheck, GCC, стандартной библиотеки Rust и зависимостей сборки. [LICENSE](../LICENSE) · [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)

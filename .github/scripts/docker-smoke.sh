@@ -47,6 +47,13 @@ check_dynamic_startup() {
   metrics="$(curl --fail --silent --show-error --max-time 5 "http://127.0.0.1:$port/metrics")"
   grep -q '^cheburcheck_target_check_success{' <<<"$metrics"
   grep -q '^cheburcheck_dynamic_check_success{.*} 0$' <<<"$metrics"
+  if [[ ! -d "$work_dir/rust-licenses" ]]; then
+    docker cp "$container:/usr/share/doc/cheburcheck-exporter/rust-licenses" "$work_dir/"
+    test -s "$work_dir/rust-licenses/COPYRIGHT-library.html"
+    grep -q $'^tokio\t' "$work_dir/rust-licenses/inventory.tsv"
+    grep -q $'^ring\t' "$work_dir/rust-licenses/inventory.tsv"
+    grep -q $'^querying\t' "$work_dir/rust-licenses/inventory.tsv"
+  fi
   docker rm --force "$container" >/dev/null
 }
 
@@ -57,4 +64,8 @@ mkdir -m 0755 "$work_dir/fifo"
 mkfifo -m 0644 "$work_dir/fifo/cheburcheck_api_token"
 export CHEBURCHECK_API_TOKEN_HOST_DIR="$work_dir/fifo"
 check_dynamic_startup 'cannot read CHEBURCHECK_API_TOKEN_FILE' "${compose[@]}"
+sed 's/interval: "6h"/interval: "5m"/' "$work_dir/config.yaml" > "$work_dir/legacy.yaml"
+chmod 0644 "$work_dir/legacy.yaml"
+mv "$work_dir/legacy.yaml" "$work_dir/config.yaml"
+check_dynamic_startup 'dynamic interval must be at least 3h' "${compose_base[@]}"
 echo "Docker smoke passed"

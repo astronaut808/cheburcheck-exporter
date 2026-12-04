@@ -22,7 +22,7 @@ use querying::Checker;
 use tokio::sync::RwLock;
 
 use crate::{
-    config::{Config, TargetConfig, ValidatedConfig, dynamic_supported},
+    config::{Config, MIN_DYNAMIC_INTERVAL, TargetConfig, ValidatedConfig, dynamic_supported},
     dynamic_checker::{DynamicClient, DynamicError},
     metrics::{CreditsState, DynamicState},
     static_checker::{DatabaseSnapshot, StaticSnapshot, now_seconds},
@@ -161,6 +161,10 @@ fn healthcheck() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn run_dynamic_loop(config: ValidatedConfig, state: Arc<AppState>) {
+    if config.dynamic_interval < MIN_DYNAMIC_INTERVAL {
+        tracing::warn!("dynamic interval must be at least 3h; dynamic checks unavailable");
+        return;
+    }
     let mut targets: Vec<_> = config
         .targets
         .iter()
