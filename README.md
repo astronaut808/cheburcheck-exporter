@@ -28,4 +28,4 @@ docker compose up -d
 - [Обновление и откат](docs/upgrading.md)
 - [Разработка и выпуск](docs/development.md)
 
-[Заметки к выпуску](CHANGELOG.md) · [Лицензия BSD-3-Clause](LICENSE) · [Уведомления о стороннем ПО](THIRD_PARTY_NOTICES.md)
+[Заметки к выпуску](CHANGELOG.md) · [Как помочь проекту](CONTRIBUTING.md) · [Сообщить об уязвимости](SECURITY.md) · [Лицензия BSD-3-Clause](LICENSE) · [Уведомления о стороннем ПО](THIRD_PARTY_NOTICES.md)
