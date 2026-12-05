@@ -28,6 +28,10 @@ curl -fsS http://localhost:10056/metrics
 
 Статика работает без ключа. Чтобы после выдачи токена динамика включалась автоматически, уберите явное `dynamic.enabled: false` из старого конфига. [Подключение токена](dynamic-checks.md#подключение-токена)
 
+### Переход с v0.1.0
+
+Сохраните существующие цели в `config.yaml` и кэш в `./data`. Для четырёх целей оставьте `static.interval: 5m` и задайте `dynamic.interval: 6h`. Прежний интервал `3h` поддерживается. В `.env` можно выбрать версионный образ `CHEBURCHECK_EXPORTER_IMAGE=ghcr.io/astronaut808/cheburcheck-exporter:v1.0.0`.
+
 ## Откат
 
 Для отката верните прежний digest в `.env` и восстановите настройки из сохранённой копии `config.yaml`. Повторите `pull` и `up` с файлами Compose, которые использовались до обновления. Если прежний образ был собран локально и у него нет digest из реестра, присвойте сохранённому ID локальный тег, выберите его через `CHEBURCHECK_EXPORTER_IMAGE` и запустите `docker compose up -d --pull never cheburcheck-exporter`.
