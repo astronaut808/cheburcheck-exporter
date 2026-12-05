@@ -1,6 +1,6 @@
 [package]
 name = "cheburcheck-exporter"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 license = "BSD-3-Clause"
 description = "Small Prometheus exporter for Cheburcheck static and dynamic checks"
@@ -19,6 +19,9 @@ futures-util = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

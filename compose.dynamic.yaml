@@ -1,0 +1,12 @@
+services:
+  cheburcheck-exporter:
+    environment:
+      CHEBURCHECK_API_TOKEN: !reset null
+      CHEBURCHECK_API_TOKEN_FILE: /run/secrets/cheburcheck_api_token
+    volumes:
+      - type: bind
+        source: ${CHEBURCHECK_API_TOKEN_HOST_DIR:-./secrets}
+        target: /run/secrets
+        read_only: true
+        bind:
+          create_host_path: true

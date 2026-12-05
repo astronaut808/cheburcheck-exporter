@@ -2,7 +2,8 @@ name: CI
 
 on:
   push:
-    branches: [master, test/dynamic-refresh]
+    branches: [master, test/dynamic-refresh, test/cheburcheck-api]
+    tags: ["v*"]
   pull_request:
     branches: [master]
   workflow_dispatch:
@@ -27,7 +28,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
-          toolchain: 1.99.1
+          toolchain: 1.100.0
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Format
@@ -46,7 +47,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
-          toolchain: 1.99.1
+          toolchain: 1.100.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install cargo-audit
         run: cargo install --locked --version 0.22.1 cargo-audit
@@ -80,6 +81,11 @@ jobs:
       - audit
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    concurrency:
+      group: ghcr-${{ github.event_name == 'push' && github.ref_type == 'tag' && 'release' || github.run_id }}
+
+    outputs:
+      image: ${{ steps.publish.outputs.image }}
 
     permissions:
       contents: read
@@ -89,9 +95,32 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: ${{ github.ref_type == 'tag' && '0' || '1' }}
+
+      - name: Select publish channel
+        id: channel
+        if: github.event_name == 'push' && !github.event.deleted
+        shell: bash
+        run: |
+          case "$GITHUB_REF" in
+            refs/heads/test/dynamic-refresh) channel=testing ;;
+            refs/heads/test/cheburcheck-api) channel=testing-api ;;
+            refs/tags/*)
+              channel="$GITHUB_REF_NAME"
+              bash .github/scripts/release-notes.sh "$channel" >/dev/null
+              version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+              test "$channel" = "v$version"
+              test "$(git rev-parse "refs/tags/$channel^{commit}")" = "$(git rev-parse HEAD)"
+              git merge-base --is-ancestor HEAD refs/remotes/origin/master
+              ;;
+            *) exit 0 ;;
+          esac
+          printf 'tag=%s\n' "$channel" >> "$GITHUB_OUTPUT"
 
       - name: Build image
-        run: docker build --pull --tag cheburcheck-exporter:ci .
+        run: |
+          docker build --pull --tag cheburcheck-exporter:ci \
+            --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" .
 
       - name: Smoke test image
         run: .github/scripts/docker-smoke.sh cheburcheck-exporter:ci
@@ -107,7 +136,7 @@ jobs:
           version: v0.74.0
 
       - name: Log in to GHCR
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/test/dynamic-refresh')
+        if: steps.channel.outputs.tag != ''
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -115,19 +144,38 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Tag and push image
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/test/dynamic-refresh')
+        id: publish
+        if: steps.channel.outputs.tag != ''
+        env:
+          CHANNEL: ${{ steps.channel.outputs.tag }}
+        shell: bash
+        run: bash .github/scripts/publish-image.sh "$CHANNEL"
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    needs: docker
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          IMAGE: ${{ needs.docker.outputs.image }}
         shell: bash
         run: |
-          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/cheburcheck-exporter"
-
-          case "$GITHUB_REF" in
-            refs/heads/master) CHANNEL=latest ;;
-            refs/heads/test/dynamic-refresh) CHANNEL=testing ;;
-            *) exit 1 ;;
-          esac
-
-          docker tag cheburcheck-exporter:ci "${IMAGE}:${GITHUB_SHA}"
-          docker tag cheburcheck-exporter:ci "${IMAGE}:${CHANNEL}"
-
-          docker push "${IMAGE}:${GITHUB_SHA}"
-          docker push "${IMAGE}:${CHANNEL}"
+          test -n "$IMAGE"
+          notes="$RUNNER_TEMP/release-notes.md"
+          bash .github/scripts/release-notes.sh "$TAG" > "$notes"
+          printf '\nОбраз для Linux amd64\n\n%s\n\n[Обновление и откат](%s/%s/blob/%s/docs/upgrading.md)\n' \
+            "$IMAGE" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$TAG" >> "$notes"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$notes"
+          else
+            gh release create "$TAG" --verify-tag --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes-file "$notes"
+          fi

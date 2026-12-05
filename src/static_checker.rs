@@ -89,7 +89,12 @@ pub async fn run_database_loop(checker: Arc<Checker>, state: Arc<RwLock<Database
             tokio::time::sleep(delay).await;
         }
         tracing::info!("refreshing local databases");
-        let result = Checker::download_all().await;
+        let result =
+            match tokio::time::timeout(Duration::from_secs(10 * 60), Checker::download_all()).await
+            {
+                Ok(result) => result.map_err(|error| error.to_string()),
+                Err(_) => Err("database download timed out after 10m".to_owned()),
+            };
         delay = match result {
             Ok(bases) => match validate_bases(&bases) {
                 Ok(()) => {
@@ -119,7 +124,7 @@ pub async fn run_database_loop(checker: Arc<Checker>, state: Arc<RwLock<Database
                 }
             },
             Err(error) => {
-                tracing::error!(?error, "database download failed; retaining last snapshot");
+                tracing::error!(%error, "database download failed; retaining last snapshot");
                 state.write().await.update_success = false;
                 retry
             }

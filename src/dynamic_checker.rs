@@ -1,16 +1,35 @@
 use futures_util::StreamExt;
-use reqwest::{Client, StatusCode, Url};
+use reqwest::{
+    Client, Response, StatusCode, Url,
+    header::{ACCEPT, AUTHORIZATION, HeaderValue},
+};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashSet;
-use std::time::Duration;
+use std::{
+    collections::HashSet,
+    env,
+    ffi::OsString,
+    fs::{self, File},
+    io::Read,
+    path::Path,
+    time::Duration,
+};
 use thiserror::Error;
 
 const MAX_SSE_LINE_BYTES: usize = 64 * 1024;
 const MAX_SSE_EVENT_BYTES: usize = 1024 * 1024;
 const MAX_CHECK_CONTEXT_BYTES: usize = 4096;
+const MAX_TOKEN_BYTES: usize = 512;
+const TOKEN_ENV: &str = "CHEBURCHECK_API_TOKEN";
+const TOKEN_FILE_ENV: &str = "CHEBURCHECK_API_TOKEN_FILE";
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const STREAM_TOTAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+pub fn token_source_configured() -> bool {
+    [TOKEN_ENV, TOKEN_FILE_ENV]
+        .into_iter()
+        .any(|name| env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DynamicSnapshot {
@@ -22,6 +41,7 @@ pub struct DynamicSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DynamicProbe {
     pub probe_id: String,
+    pub cached: Option<bool>,
     pub region: Option<String>,
     pub provider: Option<String>,
     pub asn: Option<String>,
@@ -62,10 +82,28 @@ pub struct DnsObservation {
 
 #[derive(Debug, Error)]
 pub enum DynamicError {
-    #[error("invalid Cheburcheck base URL: {0}")]
-    InvalidBaseUrl(String),
-    #[error("Cheburcheck API rate limited the {endpoint} request (HTTP 429)")]
+    #[error("dynamic checks require an HTTPS Cheburcheck origin; set dynamic.base_url")]
+    InsecureOrigin,
+    #[error("set CHEBURCHECK_API_TOKEN or CHEBURCHECK_API_TOKEN_FILE and restart the exporter")]
+    MissingToken,
+    #[error("set only one of CHEBURCHECK_API_TOKEN and CHEBURCHECK_API_TOKEN_FILE")]
+    ConflictingTokenSources,
+    #[error("cannot read CHEBURCHECK_API_TOKEN_FILE; check the mount and container permissions")]
+    UnreadableTokenFile,
+    #[error("Cheburcheck API token is empty or invalid; replace the configured token and restart")]
+    InvalidToken,
+    #[error(
+        "Cheburcheck API rate limited the {endpoint} request (HTTP 429); check credits and consider increasing dynamic.interval"
+    )]
     RateLimited { endpoint: &'static str },
+    #[error(
+        "Cheburcheck rejected authorization for {endpoint} (HTTP 401); verify the API token and signed context"
+    )]
+    Unauthorized { endpoint: &'static str },
+    #[error(
+        "Cheburcheck denied the {endpoint} request (HTTP 403); verify token access and target eligibility"
+    )]
+    Forbidden { endpoint: &'static str },
     #[error("Cheburcheck API returned HTTP {status} for {endpoint}")]
     HttpStatus {
         endpoint: &'static str,
@@ -81,12 +119,8 @@ pub enum DynamicError {
     MissingJobId,
     #[error("Cheburcheck check response has an invalid probe context")]
     InvalidJobId,
-    #[error("invalid JSON in Cheburcheck {event} event: {source}")]
-    InvalidJson {
-        event: &'static str,
-        #[source]
-        source: serde_json::Error,
-    },
+    #[error("invalid JSON in Cheburcheck {0}")]
+    InvalidJson(&'static str),
     #[error("invalid Cheburcheck SSE stream: {0}")]
     InvalidStream(String),
     #[error("Cheburcheck probe stream was idle for too long")]
@@ -98,60 +132,172 @@ pub enum DynamicError {
 }
 
 impl DynamicError {
-    pub fn is_rate_limited(&self) -> bool {
+    pub fn skip_remaining_targets(&self, credits_verified: bool) -> bool {
         matches!(self, Self::RateLimited { .. })
+            || (!credits_verified && matches!(self, Self::Unauthorized { .. }))
     }
 }
 
-pub fn client() -> Result<Client, reqwest::Error> {
+fn client(https_only: bool) -> Result<Client, reqwest::Error> {
     Client::builder()
+        .https_only(https_only)
         .connect_timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .user_agent(concat!("cheburcheck-exporter/", env!("CARGO_PKG_VERSION")))
         .build()
 }
 
-/// Runs the two upstream requests in sequence and consumes the probe SSE stream once.
-/// There are deliberately no retries here: callers schedule this at the upstream cache interval.
-pub async fn fetch(
-    client: &Client,
-    base_url: &str,
-    target: &str,
-) -> Result<DynamicSnapshot, DynamicError> {
-    let base = origin_url(base_url)?;
-    let mut check_url = base
-        .join("/api/v1/check")
-        .map_err(|error| DynamicError::InvalidBaseUrl(error.to_string()))?;
-    check_url.query_pairs_mut().append_pair("target", target);
+pub struct DynamicClient {
+    http: Client,
+    origin: Url,
+    authorization: HeaderValue,
+}
 
-    let check = client
-        .get(check_url)
-        .timeout(Duration::from_secs(30))
+impl DynamicClient {
+    pub async fn new(origin: Url) -> Result<Self, DynamicError> {
+        if origin.scheme() != "https" {
+            return Err(DynamicError::InsecureOrigin);
+        }
+        let authorization =
+            load_authorization(env::var_os(TOKEN_ENV), env::var_os(TOKEN_FILE_ENV)).await?;
+        let http = client(true).map_err(|source| DynamicError::Request {
+            endpoint: "client initialization",
+            source: source.without_url(),
+        })?;
+        Ok(Self {
+            http,
+            origin,
+            authorization,
+        })
+    }
+
+    /// Gets a signed context without credentials, then opens one authenticated SSE stream.
+    pub async fn fetch(&self, target: &str) -> Result<DynamicSnapshot, DynamicError> {
+        let mut check_url = self.origin.clone();
+        check_url.set_path("/api/v1/check");
+        check_url.query_pairs_mut().append_pair("target", target);
+        let check = send(
+            "check",
+            self.http.get(check_url).timeout(Duration::from_secs(30)),
+        )
+        .await?;
+        let check: CheckResponse = check
+            .json()
+            .await
+            .map_err(|_| DynamicError::InvalidJson("check response"))?;
+        let job_id = check.id.ok_or(DynamicError::MissingJobId)?;
+        let response = send(
+            "probe",
+            self.http
+                .get(probe_url(&self.origin, &job_id)?)
+                .header(ACCEPT, "text/event-stream")
+                .header(AUTHORIZATION, self.authorization.clone())
+                .timeout(STREAM_TOTAL_TIMEOUT + Duration::from_secs(30)),
+        )
+        .await?;
+        read_snapshot(response).await
+    }
+
+    pub async fn credits(&self) -> Result<u64, DynamicError> {
+        let mut url = self.origin.clone();
+        url.set_path("/api/v1/credits");
+        let response = send(
+            "credits",
+            self.http
+                .get(url)
+                .header(AUTHORIZATION, self.authorization.clone())
+                .timeout(Duration::from_secs(30)),
+        )
+        .await?;
+        let balance: CreditsResponse = response
+            .json()
+            .await
+            .map_err(|_| DynamicError::InvalidJson("credits response"))?;
+        Ok(balance.credits)
+    }
+}
+
+async fn load_authorization(
+    token: Option<OsString>,
+    file: Option<OsString>,
+) -> Result<HeaderValue, DynamicError> {
+    let value = match (token, file) {
+        (Some(_), Some(_)) => return Err(DynamicError::ConflictingTokenSources),
+        (None, None) => return Err(DynamicError::MissingToken),
+        (Some(token), None) => token
+            .into_string()
+            .map_err(|_| DynamicError::InvalidToken)?,
+        (None, Some(path)) => {
+            tokio::task::spawn_blocking(move || read_token_file(Path::new(&path)))
+                .await
+                .map_err(|_| DynamicError::UnreadableTokenFile)??
+        }
+    };
+    bearer_header(value.trim_ascii())
+}
+
+fn read_token_file(path: &Path) -> Result<String, DynamicError> {
+    if !fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+        return Err(DynamicError::UnreadableTokenFile);
+    }
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A FIFO swapped in after metadata() must not block open().
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .map_err(|_| DynamicError::UnreadableTokenFile)?;
+    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return Err(DynamicError::UnreadableTokenFile);
+    }
+
+    let mut value = String::new();
+    file.take((MAX_TOKEN_BYTES + 3) as u64)
+        .read_to_string(&mut value)
+        .map_err(|_| DynamicError::UnreadableTokenFile)?;
+    if value.len() > MAX_TOKEN_BYTES + 2 {
+        return Err(DynamicError::InvalidToken);
+    }
+    Ok(value)
+}
+
+fn bearer_header(token: &str) -> Result<HeaderValue, DynamicError> {
+    let unpadded = token.trim_end_matches('=');
+    if unpadded.is_empty()
+        || token.len() > MAX_TOKEN_BYTES
+        || !unpadded.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')
+        })
+    {
+        return Err(DynamicError::InvalidToken);
+    }
+    let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
+        .map_err(|_| DynamicError::InvalidToken)?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+async fn send(
+    endpoint: &'static str,
+    request: reqwest::RequestBuilder,
+) -> Result<Response, DynamicError> {
+    let response = request
         .send()
         .await
         .map_err(|source| DynamicError::Request {
-            endpoint: "check",
+            endpoint,
             source: source.without_url(),
         })?;
-    ensure_success("check", check.status())?;
-    let check: CheckResponse = check.json().await.map_err(|source| DynamicError::Request {
-        endpoint: "check",
-        source: source.without_url(),
-    })?;
-    let job_id = check.id.ok_or(DynamicError::MissingJobId)?;
-    let probe_url = probe_url(&base, &job_id)?;
-    let response = client
-        .get(probe_url)
-        .header(reqwest::header::ACCEPT, "text/event-stream")
-        .timeout(STREAM_TOTAL_TIMEOUT + Duration::from_secs(30))
-        .send()
-        .await
-        .map_err(|source| DynamicError::Request {
-            endpoint: "probe",
-            source: source.without_url(),
-        })?;
-    ensure_success("probe", response.status())?;
+    ensure_success(endpoint, response.status())?;
+    Ok(response)
+}
 
+async fn read_snapshot(response: Response) -> Result<DynamicSnapshot, DynamicError> {
     let mut stream = response.bytes_stream();
     let mut parser = SseParser::default();
     let mut snapshot = SnapshotBuilder::default();
@@ -186,22 +332,13 @@ pub async fn fetch(
     snapshot.finish()
 }
 
-fn origin_url(base_url: &str) -> Result<Url, DynamicError> {
-    let url =
-        Url::parse(base_url).map_err(|error| DynamicError::InvalidBaseUrl(error.to_string()))?;
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-        return Err(DynamicError::InvalidBaseUrl(base_url.to_owned()));
-    }
-    Ok(url)
-}
-
 fn ensure_success(endpoint: &'static str, status: StatusCode) -> Result<(), DynamicError> {
-    if status == StatusCode::TOO_MANY_REQUESTS {
-        Err(DynamicError::RateLimited { endpoint })
-    } else if !status.is_success() {
-        Err(DynamicError::HttpStatus { endpoint, status })
-    } else {
-        Ok(())
+    match status {
+        status if status.is_success() => Ok(()),
+        StatusCode::TOO_MANY_REQUESTS => Err(DynamicError::RateLimited { endpoint }),
+        StatusCode::UNAUTHORIZED => Err(DynamicError::Unauthorized { endpoint }),
+        StatusCode::FORBIDDEN => Err(DynamicError::Forbidden { endpoint }),
+        status => Err(DynamicError::HttpStatus { endpoint, status }),
     }
 }
 
@@ -217,11 +354,10 @@ fn probe_url(base: &Url, context: &str) -> Result<Url, DynamicError> {
     {
         return Err(DynamicError::InvalidJobId);
     }
-    let mut url = base
-        .join("/api/v1/probe/")
-        .map_err(|error| DynamicError::InvalidBaseUrl(error.to_string()))?;
+    let mut url = base.clone();
+    url.set_path("/api/v1/probe/");
     url.path_segments_mut()
-        .map_err(|()| DynamicError::InvalidBaseUrl("URL cannot contain path segments".into()))?
+        .map_err(|()| DynamicError::InsecureOrigin)?
         .pop_if_empty()
         .push(context);
     Ok(url)
@@ -230,6 +366,11 @@ fn probe_url(base: &Url, context: &str) -> Result<Url, DynamicError> {
 #[derive(Deserialize)]
 struct CheckResponse {
     id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CreditsResponse {
+    credits: u64,
 }
 
 #[derive(Deserialize)]
@@ -247,6 +388,7 @@ struct DoneEvent {
 #[derive(Deserialize)]
 struct ProbeEvent {
     probe_id: String,
+    cached: Option<bool>,
     #[serde(default)]
     region: Option<String>,
     #[serde(default)]
@@ -310,6 +452,7 @@ impl From<ProbeEvent> for DynamicProbe {
     fn from(probe: ProbeEvent) -> Self {
         Self {
             probe_id: probe.probe_id,
+            cached: probe.cached,
             region: probe.region,
             provider: probe.provider,
             asn: probe.asn,
@@ -386,13 +529,8 @@ impl SnapshotBuilder {
                         "duplicate started event".into(),
                     ));
                 }
-                let started: StartedEvent =
-                    serde_json::from_str(&event.data).map_err(|source| {
-                        DynamicError::InvalidJson {
-                            event: "started",
-                            source,
-                        }
-                    })?;
+                let started: StartedEvent = serde_json::from_str(&event.data)
+                    .map_err(|_| DynamicError::InvalidJson("started event"))?;
                 self.online_probes = Some(started.online_probes);
             }
             Some("result") => {
@@ -401,24 +539,16 @@ impl SnapshotBuilder {
                         "result before started event".into(),
                     ));
                 }
-                let probe: ProbeEvent = serde_json::from_str(&event.data).map_err(|source| {
-                    DynamicError::InvalidJson {
-                        event: "result",
-                        source,
-                    }
-                })?;
+                let probe: ProbeEvent = serde_json::from_str(&event.data)
+                    .map_err(|_| DynamicError::InvalidJson("result event"))?;
                 if !self.seen_probe_ids.insert(probe.probe_id.clone()) {
                     return Err(DynamicError::InvalidStream("duplicate probe result".into()));
                 }
                 self.probes.push(probe.into());
             }
             Some("done") => {
-                let done: DoneEvent = serde_json::from_str(&event.data).map_err(|source| {
-                    DynamicError::InvalidJson {
-                        event: "done",
-                        source,
-                    }
-                })?;
+                let done: DoneEvent = serde_json::from_str(&event.data)
+                    .map_err(|_| DynamicError::InvalidJson("done event"))?;
                 if self.online_probes != Some(done.online_probes)
                     || done.status != "done"
                     || done.response_count > done.online_probes
@@ -551,8 +681,9 @@ mod tests {
     use axum::{
         Json, Router,
         body::Body,
-        extract::{Path, Query},
-        response::Response,
+        extract::{OriginalUri, Path, Query},
+        http::HeaderMap,
+        response::{IntoResponse, Response},
         routing::get,
     };
     use std::{
@@ -568,6 +699,22 @@ mod tests {
     const SIGNED_CONTEXT: &str =
         "eyJhbGciOiJIUzI1NiJ9.eyJ0YXJnZXQiOiJleGFtcGxlLmNvbSJ9.example_signature-123"; // gitleaks:allow
     const LEGACY_ID: &str = "01234567-89ab-cdef-0123-456789abcdef";
+    const FIXTURE_TOKEN: &str = "credential-for-tests-only";
+
+    impl DynamicClient {
+        fn fixture(origin: &str) -> Self {
+            Self {
+                http: client(false).unwrap(),
+                origin: Url::parse(origin).unwrap(),
+                authorization: bearer_header(FIXTURE_TOKEN).unwrap(),
+            }
+        }
+    }
+
+    fn assert_authorized(headers: &HeaderMap) {
+        let expected = format!("Bearer {FIXTURE_TOKEN}");
+        assert_eq!(headers.get(AUTHORIZATION).unwrap(), expected.as_str());
+    }
 
     struct TestServer {
         origin: String,
@@ -588,28 +735,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn token_sources_fail_closed_and_hide_values() {
+        assert!(matches!(
+            load_authorization(None, None).await,
+            Err(DynamicError::MissingToken)
+        ));
+        assert!(matches!(
+            load_authorization(Some("".into()), Some("".into())).await,
+            Err(DynamicError::ConflictingTokenSources)
+        ));
+        assert!(matches!(
+            load_authorization(None, Some("".into())).await,
+            Err(DynamicError::UnreadableTokenFile)
+        ));
+        for token in ["", " \r\n ", "fake\r\nX-Injection: example", "токен"] {
+            assert!(matches!(
+                load_authorization(Some(token.into()), None).await,
+                Err(DynamicError::InvalidToken)
+            ));
+        }
+        let value = load_authorization(Some(FIXTURE_TOKEN.into()), None)
+            .await
+            .unwrap();
+        assert!(value.is_sensitive());
+        assert!(!format!("{value:?}").contains(FIXTURE_TOKEN));
+        assert!(matches!(
+            DynamicClient::new(Url::parse("http://example.com").unwrap()).await,
+            Err(DynamicError::InsecureOrigin)
+        ));
+    }
+
+    #[tokio::test]
+    async fn token_file_accepts_a_trailing_newline() {
+        let token_path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/api-token.txt");
+        let value = load_authorization(None, Some(token_path.into())).await;
+        assert_eq!(value.unwrap(), bearer_header(FIXTURE_TOKEN).unwrap());
+    }
+
+    #[tokio::test]
+    async fn token_file_rejects_non_regular_paths() {
+        assert!(matches!(
+            load_authorization(None, Some(env!("CARGO_MANIFEST_DIR").into())).await,
+            Err(DynamicError::UnreadableTokenFile)
+        ));
+        #[cfg(unix)]
+        assert!(matches!(
+            load_authorization(None, Some("/dev/zero".into())).await,
+            Err(DynamicError::UnreadableTokenFile)
+        ));
+    }
+
+    #[test]
+    fn malformed_sse_does_not_echo_remote_json() {
+        let error = SnapshotBuilder::default()
+            .handle(SseEvent {
+                kind: Some("started".into()),
+                data: format!(r#"{{"online_probes":"{FIXTURE_TOKEN}"}}"#),
+            })
+            .unwrap_err();
+        assert!(matches!(error, DynamicError::InvalidJson("started event")));
+        assert!(!format!("{error:?} {error}").contains(FIXTURE_TOKEN));
+    }
+
+    #[tokio::test]
     async fn http_accepts_signed_context_and_legacy_uuid_and_finishes_without_eof() {
         for context in [SIGNED_CONTEXT, LEGACY_ID] {
             let requests = Arc::new(AtomicUsize::new(0));
             let check_requests = requests.clone();
             let probe_requests = requests.clone();
             let app = Router::new()
-                .route("/api/v1/check", get(move |Query(query): Query<HashMap<String, String>>| {
+                .route("/api/v1/check", get(move |headers: HeaderMap, Query(query): Query<HashMap<String, String>>| {
                     let requests = check_requests.clone();
                     async move {
+                        assert!(!headers.contains_key(AUTHORIZATION));
                         assert_eq!(query.get("target").map(String::as_str), Some("example.com"));
                         requests.fetch_add(1, Ordering::SeqCst);
                         Json(serde_json::json!({"id": context}))
                     }
                 }))
-                .route("/api/v1/probe/{context}", get(move |Path(received): Path<String>| {
+                .route("/api/v1/probe/{context}", get(move |headers: HeaderMap, OriginalUri(uri): OriginalUri, Path(received): Path<String>| {
                     let requests = probe_requests.clone();
                     async move {
+                        assert_authorized(&headers);
+                        assert!(uri.query().is_none());
                         assert_eq!(received, context);
                         requests.fetch_add(1, Ordering::SeqCst);
                         let stream = futures_util::stream::iter([
                             Ok::<_, Infallible>("event: started\ndata: {\"online_probes\":1}\n\nevent: res"),
-                            Ok("ult\ndata: {\"probe_id\":\"7\",\"verdicts\":[\"cdn_block\"],\"dpi_hop\":0,\"host_results\":[{\"host_id\":\"cdn\",\"host\":\"Blacklist\",\"probe_evidence\":{\"type\":\"DataTimeout\",\"bytes\":16384}}]}\n\nevent: done\ndata: {\"status\":\"done\",\"response_count\":1,\"online_probes\":1}\n\n"),
+                            Ok("ult\ndata: {\"probe_id\":\"7\",\"cached\":true,\"verdicts\":[\"ok\",\"cdn_block\"],\"dpi_hop\":0,\"host_results\":[{\"host_id\":\"cdn\",\"host\":\"Blacklist\",\"probe_evidence\":{\"type\":\"DataTimeout\",\"bytes\":16384}}]}\n\nevent: done\ndata: {\"status\":\"done\",\"response_count\":1,\"online_probes\":1}\n\n"),
                         ]).chain(futures_util::stream::pending());
                         Response::builder()
                             .header("content-type", "text/event-stream")
@@ -620,14 +833,14 @@ mod tests {
             let server = serve(app).await;
             let snapshot = tokio::time::timeout(
                 Duration::from_secs(2),
-                fetch(&client().unwrap(), &server.origin, "example.com"),
+                DynamicClient::fixture(&server.origin).fetch("example.com"),
             )
             .await
             .unwrap()
             .unwrap();
             assert_eq!(requests.load(Ordering::SeqCst), 2);
             assert_eq!(snapshot.responded_probes, 1);
-            assert_eq!(snapshot.probes[0].verdicts, ["cdn_block"]);
+            assert_eq!(snapshot.probes[0].verdicts, ["ok", "cdn_block"]);
             assert_eq!(snapshot.probes[0].dpi_hop, Some(0));
             assert_eq!(
                 snapshot.probes[0].host_results[0].data_timeout_bytes,
@@ -645,12 +858,15 @@ mod tests {
                 &[state],
                 &crate::static_checker::DatabaseSnapshot::default(),
                 true,
+                crate::metrics::CreditsState::default(),
             );
             assert!(metrics.contains(
                 "cheburcheck_dynamic_check_success{name=\"test\",target=\"example.com\"} 1"
             ));
             assert!(metrics.contains("cheburcheck_dynamic_verdict_count{name=\"test\",target=\"example.com\",verdict=\"cdn_block\"} 1"));
+            assert!(metrics.contains("cheburcheck_dynamic_probe_cached{name=\"test\",target=\"example.com\",probe_id=\"7\",region=\"\",provider=\"\",asn=\"\"} 1"));
             assert!(!metrics.contains(context));
+            assert!(!metrics.contains(FIXTURE_TOKEN));
         }
     }
 
@@ -686,11 +902,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_reports_rate_limits_and_expired_context_without_retrying() {
+    async fn http_reports_auth_and_rate_limit_errors_without_retrying() {
         for (check_status, probe_status, endpoint) in [
             (StatusCode::TOO_MANY_REQUESTS, StatusCode::OK, "check"),
             (StatusCode::OK, StatusCode::TOO_MANY_REQUESTS, "probe"),
             (StatusCode::OK, StatusCode::UNAUTHORIZED, "probe"),
+            (StatusCode::OK, StatusCode::FORBIDDEN, "probe"),
         ] {
             let requests = Arc::new(AtomicUsize::new(0));
             let check_requests = requests.clone();
@@ -712,33 +929,36 @@ mod tests {
                     )
                     .route(
                         "/api/v1/probe/{context}",
-                        get(move || {
+                        get(move |headers: HeaderMap| {
                             let requests = probe_requests.clone();
                             async move {
+                                assert_authorized(&headers);
                                 requests.fetch_add(1, Ordering::SeqCst);
-                                probe_status
+                                (probe_status, FIXTURE_TOKEN)
                             }
                         }),
                     ),
             )
             .await;
-            let error = fetch(&client().unwrap(), &server.origin, "example.com")
+            let error = DynamicClient::fixture(&server.origin)
+                .fetch("example.com")
                 .await
                 .unwrap_err();
-            if probe_status == StatusCode::UNAUTHORIZED {
-                assert!(matches!(
+            match probe_status {
+                StatusCode::UNAUTHORIZED => assert!(matches!(
                     error,
-                    DynamicError::HttpStatus {
-                        status: StatusCode::UNAUTHORIZED,
-                        endpoint: "probe"
-                    }
-                ));
-            } else {
-                assert!(
-                    matches!(error, DynamicError::RateLimited { endpoint: actual } if actual == endpoint)
-                );
+                    DynamicError::Unauthorized { endpoint: "probe" }
+                )),
+                StatusCode::FORBIDDEN => assert!(matches!(
+                    error,
+                    DynamicError::Forbidden { endpoint: "probe" }
+                )),
+                _ => assert!(matches!(
+                    error, DynamicError::RateLimited { endpoint: actual } if actual == endpoint
+                )),
             }
             assert!(!format!("{error:?} {error}").contains(SIGNED_CONTEXT));
+            assert!(!format!("{error:?} {error}").contains(FIXTURE_TOKEN));
             assert_eq!(
                 requests.load(Ordering::SeqCst),
                 if endpoint == "check" { 1 } else { 2 }
@@ -747,27 +967,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_does_not_follow_probe_redirects() {
+    async fn http_does_not_follow_redirects_on_any_endpoint() {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let unexpected_requests = requests.clone();
+        let other = serve(Router::new().route(
+            "/unexpected",
+            get(move || {
+                let requests = unexpected_requests.clone();
+                async move {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::IM_A_TEAPOT
+                }
+            }),
+        ))
+        .await;
+        let redirect = format!("{}/unexpected", other.origin);
+        let probe_redirect = redirect.clone();
+        let credits_redirect = redirect.clone();
         let server = serve(
             Router::new()
                 .route(
                     "/api/v1/check",
-                    get(|| async { Json(serde_json::json!({"id": SIGNED_CONTEXT})) }),
+                    get(move |Query(query): Query<HashMap<String, String>>| {
+                        let redirect = redirect.clone();
+                        async move {
+                            if query.get("target").is_some_and(|target| target == "example.net") {
+                                axum::response::Redirect::temporary(&redirect).into_response()
+                            } else {
+                                Json(serde_json::json!({"id": SIGNED_CONTEXT})).into_response()
+                            }
+                        }
+                    }),
                 )
                 .route(
                     "/api/v1/probe/{context}",
-                    get(|| async { axum::response::Redirect::temporary("/unexpected") }),
+                    get(move || async move { axum::response::Redirect::temporary(&probe_redirect) }),
                 )
-                .route("/unexpected", get(|| async { StatusCode::IM_A_TEAPOT })),
+                .route(
+                    "/api/v1/credits",
+                    get(move || async move { axum::response::Redirect::temporary(&credits_redirect) }),
+                ),
         )
         .await;
-        assert!(matches!(
-            fetch(&client().unwrap(), &server.origin, "example.com").await,
-            Err(DynamicError::HttpStatus {
-                endpoint: "probe",
-                status: StatusCode::TEMPORARY_REDIRECT
-            })
-        ));
+        let client = DynamicClient::fixture(&server.origin);
+        for (error, endpoint) in [
+            (client.fetch("example.net").await.unwrap_err(), "check"),
+            (client.fetch("example.com").await.unwrap_err(), "probe"),
+            (client.credits().await.unwrap_err(), "credits"),
+        ] {
+            assert!(matches!(
+                error,
+                DynamicError::HttpStatus {
+                    endpoint: actual,
+                    status: StatusCode::TEMPORARY_REDIRECT
+                } if actual == endpoint
+            ));
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -795,11 +1051,115 @@ mod tests {
                 ),
         )
         .await;
-        let error = fetch(&client().unwrap(), &server.origin, "example.com")
+        let error = DynamicClient::fixture(&server.origin)
+            .fetch("example.com")
             .await
             .unwrap_err();
         assert!(matches!(&error, DynamicError::Request { source, .. } if source.url().is_none()));
         assert!(!format!("{error:?} {error}").contains(SIGNED_CONTEXT));
+    }
+
+    #[tokio::test]
+    async fn http_rounds_poll_credits_once_and_keep_snapshots_after_auth_and_limits() {
+        use crate::{AppState, config::TargetConfig, metrics::DynamicState, run_dynamic_round};
+        use tokio::sync::RwLock;
+
+        let credit_requests = Arc::new(AtomicUsize::new(0));
+        let probe_requests = Arc::new(AtomicUsize::new(0));
+        let credit_count = credit_requests.clone();
+        let probe_count = probe_requests.clone();
+        let server = serve(
+            Router::new()
+                .route("/api/v1/credits", get(move |headers: HeaderMap, OriginalUri(uri): OriginalUri| {
+                    let count = credit_count.clone();
+                    async move {
+                        assert_authorized(&headers);
+                        assert!(uri.query().is_none());
+                        if count.fetch_add(1, Ordering::SeqCst) < 3 {
+                            Json(serde_json::json!({"credits": 0})).into_response()
+                        } else {
+                            (StatusCode::UNAUTHORIZED, FIXTURE_TOKEN).into_response()
+                        }
+                    }
+                }))
+                .route("/api/v1/check", get(|| async {
+                    Json(serde_json::json!({"id": SIGNED_CONTEXT}))
+                }))
+                .route("/api/v1/probe/{context}", get(move |headers: HeaderMap| {
+                    let count = probe_count.clone();
+                    async move {
+                        assert_authorized(&headers);
+                        match count.fetch_add(1, Ordering::SeqCst) {
+                            0 | 1 | 3 => (
+                                [(reqwest::header::CONTENT_TYPE, "text/event-stream")],
+                                "event: started\ndata: {\"online_probes\":1}\n\n\
+                                 event: result\ndata: {\"probe_id\":\"7\",\"cached\":false}\n\n\
+                                 event: done\ndata: {\"status\":\"done\",\"response_count\":1,\"online_probes\":1}\n\n",
+                            ).into_response(),
+                            2 => StatusCode::UNAUTHORIZED.into_response(),
+                            _ => StatusCode::TOO_MANY_REQUESTS.into_response(),
+                        }
+                    }
+                })),
+        ).await;
+        let state = AppState {
+            targets: ["example.com", "example.net"]
+                .into_iter()
+                .map(|target| TargetConfig {
+                    name: target.into(),
+                    target: target.into(),
+                })
+                .collect(),
+            static_snapshots: Default::default(),
+            dynamic_snapshots: RwLock::new(vec![DynamicState::default(); 2]),
+            credits: Default::default(),
+            database: Default::default(),
+            dynamic_enabled: true,
+        };
+        let targets: Vec<_> = state.targets.iter().enumerate().collect();
+        let client = DynamicClient::fixture(&server.origin);
+        run_dynamic_round(&client, &state, &targets, Duration::ZERO).await;
+        assert!(
+            state
+                .dynamic_snapshots
+                .read()
+                .await
+                .iter()
+                .all(|target| target.success)
+        );
+        assert_eq!(credit_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(probe_requests.load(Ordering::SeqCst), 2);
+        assert_eq!(state.credits.read().await.last_fetch.unwrap().0, 0);
+        assert!(state.credits.read().await.success);
+
+        run_dynamic_round(&client, &state, &targets, Duration::ZERO).await;
+        let original = state.dynamic_snapshots.read().await.clone();
+        assert_eq!(probe_requests.load(Ordering::SeqCst), 4);
+        assert!(!original[0].success);
+        assert!(original[1].success);
+
+        run_dynamic_round(&client, &state, &targets, Duration::ZERO).await;
+        let last_credits = state.credits.read().await.last_fetch;
+        assert_eq!(probe_requests.load(Ordering::SeqCst), 5);
+        assert!(
+            state
+                .dynamic_snapshots
+                .read()
+                .await
+                .iter()
+                .all(|target| !target.success)
+        );
+
+        run_dynamic_round(&client, &state, &targets, Duration::ZERO).await;
+        assert_eq!(credit_requests.load(Ordering::SeqCst), 4);
+        assert_eq!(probe_requests.load(Ordering::SeqCst), 5);
+        assert_eq!(state.credits.read().await.last_fetch, last_credits);
+        assert!(!state.credits.read().await.success);
+        for (current, old) in state.dynamic_snapshots.read().await.iter().zip(original) {
+            assert!(!current.success);
+            assert_eq!(current.last_fetch, old.last_fetch);
+            assert_eq!(current.snapshot, old.snapshot);
+        }
     }
 
     #[test]

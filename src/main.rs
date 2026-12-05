@@ -22,8 +22,9 @@ use querying::Checker;
 use tokio::sync::RwLock;
 
 use crate::{
-    config::{Config, TargetConfig, ValidatedConfig, dynamic_supported},
-    metrics::DynamicState,
+    config::{Config, MIN_DYNAMIC_INTERVAL, TargetConfig, ValidatedConfig, dynamic_supported},
+    dynamic_checker::{DynamicClient, DynamicError},
+    metrics::{CreditsState, DynamicState},
     static_checker::{DatabaseSnapshot, StaticSnapshot, now_seconds},
 };
 
@@ -31,6 +32,7 @@ struct AppState {
     targets: Vec<TargetConfig>,
     static_snapshots: Arc<RwLock<Vec<StaticSnapshot>>>,
     dynamic_snapshots: RwLock<Vec<DynamicState>>,
+    credits: RwLock<CreditsState>,
     database: Arc<RwLock<DatabaseSnapshot>>,
     dynamic_enabled: bool,
 }
@@ -50,12 +52,14 @@ async fn metrics_handler(State(state): State<Arc<AppState>>) -> impl IntoRespons
     tracing::debug!("dynamic snapshot acquired");
     let database = state.database.read().await.clone();
     tracing::debug!("database snapshot acquired");
+    let credits = *state.credits.read().await;
     let body = metrics::render(
         &state.targets,
         &static_snapshots,
         &dynamic_snapshots,
         &database,
         state.dynamic_enabled,
+        credits,
     );
     tracing::debug!(bytes = body.len(), "metrics rendered");
     (
@@ -97,6 +101,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .collect(),
         ),
         database: Arc::new(RwLock::new(DatabaseSnapshot::default())),
+        credits: RwLock::new(CreditsState::default()),
         targets: config.targets.clone(),
         dynamic_enabled: config.dynamic_enabled,
     });
@@ -156,38 +161,87 @@ fn healthcheck() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn run_dynamic_loop(config: ValidatedConfig, state: Arc<AppState>) {
-    let client = match dynamic_checker::client() {
+    if config.dynamic_interval < MIN_DYNAMIC_INTERVAL {
+        tracing::warn!("dynamic interval must be at least 3h; dynamic checks unavailable");
+        return;
+    }
+    let mut targets: Vec<_> = config
+        .targets
+        .iter()
+        .enumerate()
+        .filter(|(_, target)| dynamic_supported(&target.target))
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    let client = match DynamicClient::new(config.dynamic_base_url).await {
         Ok(client) => client,
         Err(error) => {
-            tracing::error!(%error, "dynamic HTTP client initialization failed");
+            tracing::warn!(%error, "dynamic checks unavailable");
             return;
         }
     };
     loop {
-        for (index, target) in config.targets.iter().enumerate() {
-            if !dynamic_supported(&target.target) {
-                continue;
-            }
-            tracing::info!(target = %target.name, "dynamic check started");
-            match dynamic_checker::fetch(&client, &config.dynamic_base_url, &target.target).await {
-                Ok(snapshot) => {
-                    let mut all = state.dynamic_snapshots.write().await;
-                    all[index].record_success(snapshot, now_seconds());
-                    tracing::info!(target = %target.name, "dynamic check completed");
-                }
-                Err(error) => {
-                    state.dynamic_snapshots.write().await[index].record_failure();
-                    tracing::warn!(target = %target.name, %error, "dynamic check failed");
-                    if error.is_rate_limited() {
-                        tracing::warn!("remote rate limit reached; cooling down for 15 minutes");
-                        tokio::time::sleep(Duration::from_secs(15 * 60)).await;
-                    }
-                }
-            }
-            // Four requests per minute at most, well below the source's 5 RPM probe limit.
-            tokio::time::sleep(Duration::from_secs(15)).await;
-        }
+        run_dynamic_round(&client, &state, &targets, Duration::from_secs(15)).await;
+        // Start with a different target so a recurring quota limit cannot starve the tail.
+        targets.rotate_left(1);
         tokio::time::sleep(config.dynamic_interval).await;
+    }
+}
+
+async fn refresh_credits(client: &DynamicClient, state: &AppState) -> Result<(), DynamicError> {
+    let result = client.credits().await;
+    let mut credits = state.credits.write().await;
+    credits.success = result.is_ok();
+    match result {
+        Ok(balance) => {
+            credits.last_fetch = Some((balance, now_seconds()));
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn run_dynamic_round(
+    client: &DynamicClient,
+    state: &AppState,
+    targets: &[(usize, &TargetConfig)],
+    spacing: Duration,
+) {
+    let mut skip = false;
+    let credits_verified = match refresh_credits(client, state).await {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%error, "API credit balance refresh failed");
+            skip = error.skip_remaining_targets(false);
+            false
+        }
+    };
+    for &(index, target) in targets {
+        if skip {
+            state.dynamic_snapshots.write().await[index].record_failure();
+            continue;
+        }
+        tracing::info!(target = %target.name, "dynamic check started");
+        match client.fetch(&target.target).await {
+            Ok(snapshot) => {
+                state.dynamic_snapshots.write().await[index]
+                    .record_success(snapshot, now_seconds());
+                tracing::info!(target = %target.name, "dynamic check completed");
+            }
+            Err(error) => {
+                state.dynamic_snapshots.write().await[index].record_failure();
+                tracing::warn!(target = %target.name, %error, "dynamic check failed");
+                // A valid token can receive a 401 for a target's signed context.
+                skip = error.skip_remaining_targets(credits_verified);
+                if skip {
+                    tracing::warn!("remaining dynamic checks deferred to the next scheduled round");
+                }
+            }
+        }
+        if !skip {
+            tokio::time::sleep(spacing).await;
+        }
     }
 }
 
@@ -205,6 +259,7 @@ mod tests {
             static_snapshots: Arc::new(RwLock::new(vec![StaticSnapshot::default()])),
             dynamic_snapshots: RwLock::new(vec![DynamicState::default()]),
             database: Arc::new(RwLock::new(DatabaseSnapshot::default())),
+            credits: RwLock::new(CreditsState::default()),
             dynamic_enabled: false,
         });
         let health = router(state.clone())
@@ -233,5 +288,7 @@ mod tests {
         let body = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(body.contains("cheburcheck_target_check_success{name=\"x\",target=\"1.1.1.1\"} 0"));
         assert!(body.contains("# TYPE cheburcheck_target_check_success gauge"));
+        assert!(!body.contains("cheburcheck_dynamic_"));
+        assert!(!body.contains("cheburcheck_api_credits"));
     }
 }

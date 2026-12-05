@@ -2,4 +2,6 @@ target
 .git
 data
 config.yaml
+.env
+secrets/
 *.log

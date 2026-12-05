@@ -4,6 +4,8 @@ services:
     pull_policy: always
     container_name: cheburcheck-exporter
     restart: unless-stopped
+    environment:
+      CHEBURCHECK_API_TOKEN:
     ports:
       - "10056:10056"
     volumes:
