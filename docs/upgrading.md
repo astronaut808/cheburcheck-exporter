@@ -11,7 +11,7 @@ docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$old_image
 
 Возьмите [актуальный compose.yaml](../compose.yaml) из выбранного выпуска. Если у вас собственные порты или каталоги, сохраните их и добавьте ключ `CHEBURCHECK_API_TOKEN:` в `environment` сервиса `cheburcheck-exporter`.
 
-Чтобы закрепить тестовый или стабильный образ по digest, добавьте строку в локальный `.env`, сохранив его остальные параметры. Используйте digest из PR или выпуска.
+Чтобы закрепить образ по digest, добавьте строку в локальный `.env`, сохранив его остальные параметры. Используйте digest из выпуска.
 
 ```dotenv
 CHEBURCHECK_EXPORTER_IMAGE=ghcr.io/astronaut808/cheburcheck-exporter@sha256:<digest>
@@ -30,7 +30,7 @@ curl -fsS http://localhost:10056/metrics
 
 ### Переход с v0.1.0
 
-Сохраните существующие цели в `config.yaml` и кэш в `./data`. Для четырёх целей оставьте `static.interval: 5m` и задайте `dynamic.interval: 6h`. Прежний интервал `3h` поддерживается. В `.env` можно выбрать версионный образ `CHEBURCHECK_EXPORTER_IMAGE=ghcr.io/astronaut808/cheburcheck-exporter:v1.0.0`.
+Сохраните существующие цели в `config.yaml` и кэш в `./data`. Интервал динамики `3h` поддерживается. В `.env` можно выбрать версионный образ `CHEBURCHECK_EXPORTER_IMAGE=ghcr.io/astronaut808/cheburcheck-exporter:v1.0.0`.
 
 ## Откат
 

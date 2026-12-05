@@ -14,20 +14,18 @@ cargo test --locked --all-targets
 
 ## CI и публикация
 
-CI запускается для PR в `master`, на `master` и еженедельно. RustSec проверяет зависимости, Gitleaks — историю, Semgrep и Trivy — исходники. Actionlint, ShellCheck, Hadolint и zizmor проверяют workflow, скрипты и Dockerfile. CI собирает Linux amd64, проверяет `/health` и `/metrics` и сканирует образ Trivy. Из ветки `test/cheburcheck-api` проверенный образ публикуется под `testing-api` и полным SHA коммита.
+CI запускается для PR в `master`, на `master` и еженедельно. RustSec проверяет зависимости, Gitleaks — историю, Semgrep и Trivy — исходники. Actionlint, ShellCheck, Hadolint и zizmor проверяют workflow, скрипты и Dockerfile. CI собирает образ Linux amd64, проверяет `/health` и `/metrics` и сканирует образ Trivy.
 
 Dependabot раз в неделю группирует минорные и патч-обновления Cargo, GitHub Actions и Docker. Мажорные обновления приходят отдельно. Обычные обновления ждут семь дней, обновления безопасности идут отдельным потоком. Для обновления Rust приводите в соответствие `rust-toolchain.toml` и Docker builder в одном PR.
 
-Для стабильного выпуска обновите версию в `Cargo.toml` и `Cargo.lock`, добавьте раздел `## vX.Y.Z` в [changelog](../CHANGELOG.md) и влейте PR в `master`. После успешного CI на `master` отправьте подписанный тег на этом коммите.
+Для стабильного выпуска обновите версию в `Cargo.toml` и `Cargo.lock`, добавьте раздел `## vX.Y.Z` в [changelog](../CHANGELOG.md) и влейте PR в `master`. После успешного CI создайте подписанный тег на проверенном коммите. Подставьте номер выпуска вместо `X.Y.Z`.
 
 ```sh
-git tag -s v1.0.0 -m v1.0.0
-git push origin v1.0.0
+git tag -s vX.Y.Z -m vX.Y.Z
+git push origin vX.Y.Z
 ```
 
-По тегу Actions повторяет проверки, публикует проверенный образ в GHCR под `v1.0.0` и полным SHA коммита, обновляет `latest` для старшей опубликованной версии и создаёт GitHub Release из changelog. Отправляйте по одному тегу за раз.
-
-Репозиторий и пакет GHCR открываются отдельно. При открытии пакета становятся доступны и его предыдущие версии. После открытия проверьте скачивание версии без входа в GHCR. [Видимость пакетов GitHub](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility)
+По тегу Actions повторяет проверки, публикует образ под версией и полным SHA коммита, обновляет `latest` для старшей опубликованной версии и создаёт GitHub Release из changelog. Отправляйте по одному тегу за раз.
 
 ## Лицензия
 

@@ -1,21 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-channel="${1:?usage: publish-image.sh TAG}"
+version_tag="${1:?usage: publish-image.sh TAG}"
 owner=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
 image="ghcr.io/$owner/cheburcheck-exporter"
 sha=$(git rev-parse HEAD)
-
-push_image() {
-  docker tag cheburcheck-exporter:ci "$image:$1"
-  docker push "$image:$1"
-}
-
-if [[ "$GITHUB_REF_TYPE" != tag ]]; then
-  push_image "$sha"
-  push_image "$channel"
-  exit 0
-fi
 
 # Only a confirmed missing manifest permits creating a version tag.
 inspect_version() {
@@ -31,17 +20,18 @@ inspect_version() {
   fi
 }
 
-if details=$(inspect_version "$channel"); then
-  echo "Reusing the published image for $channel"
+if details=$(inspect_version "$version_tag"); then
+  echo "Reusing the published image for $version_tag"
 else
   [[ "$?" == 1 ]] || exit 1
-  push_image "$channel"
-  details=$(inspect_version "$channel")
+  docker tag cheburcheck-exporter:ci "$image:$version_tag"
+  docker push "$image:$version_tag"
+  details=$(inspect_version "$version_tag")
 fi
 
 read -r digest revision <<< "$details"
 [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ && "$revision" == "$sha" ]] || {
-  printf 'Image %s does not match commit %s\n' "$channel" "$sha" >&2
+  printf 'Image %s does not match commit %s\n' "$version_tag" "$sha" >&2
   exit 1
 }
 
@@ -49,7 +39,7 @@ read -r digest revision <<< "$details"
 aliases=(--tag "$image:$sha")
 tags=$(git tag --merged refs/remotes/origin/master --sort=-version:refname)
 while IFS= read -r tag; do
-  if [[ "$tag" == "$channel" ]]; then
+  if [[ "$tag" == "$version_tag" ]]; then
     aliases+=(--tag "$image:latest")
     break
   fi

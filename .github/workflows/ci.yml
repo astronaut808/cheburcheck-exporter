@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [master, test/dynamic-refresh, test/cheburcheck-api]
+    branches: [master]
     tags: ["v*"]
   pull_request:
     branches: [master]
@@ -107,7 +107,7 @@ jobs:
 
     permissions:
       contents: read
-      packages: write # Publish the checked image from selected branch and tag pushes.
+      packages: write # Publish the checked image from a stable tag push.
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -115,25 +115,18 @@ jobs:
           persist-credentials: false
           fetch-depth: ${{ github.ref_type == 'tag' && '0' || '1' }}
 
-      - name: Select publish channel
-        id: channel
-        if: github.event_name == 'push' && !github.event.deleted
+      - name: Verify release tag
+        id: release_tag
+        if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
         shell: bash
         run: |
-          case "$GITHUB_REF" in
-            refs/heads/test/dynamic-refresh) channel=testing ;;
-            refs/heads/test/cheburcheck-api) channel=testing-api ;;
-            refs/tags/*)
-              channel="$GITHUB_REF_NAME"
-              bash .github/scripts/release-notes.sh "$channel" >/dev/null
-              version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
-              test "$channel" = "v$version"
-              test "$(git rev-parse "refs/tags/$channel^{commit}")" = "$(git rev-parse HEAD)"
-              git merge-base --is-ancestor HEAD refs/remotes/origin/master
-              ;;
-            *) exit 0 ;;
-          esac
-          printf 'tag=%s\n' "$channel" >> "$GITHUB_OUTPUT"
+          tag="$GITHUB_REF_NAME"
+          bash .github/scripts/release-notes.sh "$tag" >/dev/null
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          test "$tag" = "v$version"
+          test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$(git rev-parse HEAD)"
+          git merge-base --is-ancestor HEAD refs/remotes/origin/master
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
 
       - name: Build image
         run: |
@@ -154,7 +147,7 @@ jobs:
           version: v0.74.0
 
       - name: Log in to GHCR
-        if: steps.channel.outputs.tag != ''
+        if: steps.release_tag.outputs.tag != ''
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -163,11 +156,11 @@ jobs:
 
       - name: Tag and push image
         id: publish
-        if: steps.channel.outputs.tag != ''
+        if: steps.release_tag.outputs.tag != ''
         env:
-          CHANNEL: ${{ steps.channel.outputs.tag }}
+          TAG: ${{ steps.release_tag.outputs.tag }}
         shell: bash
-        run: bash .github/scripts/publish-image.sh "$CHANNEL"
+        run: bash .github/scripts/publish-image.sh "$TAG"
 
   release:
     name: release

@@ -17,6 +17,7 @@ scrape_configs:
 
 - `cheburcheck_database_update_success` и `cheburcheck_database_last_update_timestamp_seconds` показывают результат последнего обновления локальных баз и время последнего успеха. `cheburcheck_database_ipv4_addresses` содержит суммарный размер IPv4-списков RKN и CDN в адресах.
 - `cheburcheck_target_check_success` показывает, удалась ли локальная проверка. `cheburcheck_target_blocked` и метрики RKN/CDN отражают совпадения по спискам. Метрики `*_info` показывают тип цели, IP, префиксы и доступные географические и сетевые данные.
+
 ## Динамические проверки
 
 - `cheburcheck_dynamic_check_success` равна `0` при сбое, пропуске из-за лимита или до первого завершённого запроса. При сбое старый успешный снимок сохраняется. Давность его получения можно проверить запросом `time() - cheburcheck_dynamic_last_fetch_timestamp_seconds`. Время получения снимка измеряет экспортер. Время измерения на сканере API не сообщает.
