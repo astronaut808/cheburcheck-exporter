@@ -6,7 +6,7 @@
 
 ## Быстрый запуск
 
-Статические проверки работают без токена. Пример запуска для Linux с Docker Compose v2.
+Для запуска готового образа нужны Linux amd64 и Docker Compose v2. Статические проверки работают без токена.
 
 ```sh
 cp config.example.yaml config.yaml
