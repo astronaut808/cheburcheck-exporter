@@ -2,7 +2,7 @@
 
 ## Локальные проверки
 
-Docker builder, CI и `rust-toolchain.toml` используют Rust 1.100.0. HTTP/SSE-тесты используют локальный сервер и тестовые данные.
+Используйте Rust из `rust-toolchain.toml`. CI проверяет, что ему соответствует версия Docker builder. HTTP/SSE-тесты используют локальный сервер и тестовые данные.
 
 ```sh
 cargo fmt --all -- --check
@@ -10,9 +10,13 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-targets
 ```
 
+Чтобы проверить workflow и контейнер, можно запустить `actionlint`, `shellcheck .github/scripts/*.sh`, `hadolint Dockerfile` и `docker compose config -q`.
+
 ## CI и публикация
 
-CI проверяет Rust, зависимости и исходники, собирает Linux amd64, проверяет `/health` и `/metrics` и сканирует образ. Из ветки `test/cheburcheck-api` проверенный образ публикуется под `testing-api` и полным SHA коммита.
+CI запускается для PR в `master`, на `master` и еженедельно. RustSec проверяет зависимости, Gitleaks — историю, Semgrep и Trivy — исходники. Actionlint, ShellCheck, Hadolint и zizmor проверяют workflow, скрипты и Dockerfile. CI собирает Linux amd64, проверяет `/health` и `/metrics` и сканирует образ Trivy. Из ветки `test/cheburcheck-api` проверенный образ публикуется под `testing-api` и полным SHA коммита.
+
+Dependabot раз в неделю группирует минорные и патч-обновления Cargo, GitHub Actions и Docker. Мажорные обновления приходят отдельно. Обычные обновления ждут семь дней, обновления безопасности идут отдельным потоком. Для обновления Rust приводите в соответствие `rust-toolchain.toml` и Docker builder в одном PR.
 
 Для стабильного выпуска обновите версию в `Cargo.toml` и `Cargo.lock`, добавьте раздел `## vX.Y.Z` в [changelog](../CHANGELOG.md) и влейте PR в `master`. После успешного CI на `master` отправьте подписанный тег на этом коммите.
 

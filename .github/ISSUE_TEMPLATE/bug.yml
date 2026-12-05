@@ -1,0 +1,17 @@
+name: Ошибка
+description: Сообщить о некорректном поведении экспортера
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Версия или digest образа
+      placeholder: v1.0.0
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Что произошло и чего ожидали
+      description: Укажите режим запуска и шаги для воспроизведения. Используйте документационные адреса и тестовые значения. Отчёт об уязвимости отправляйте через Security.
+    validations:
+      required: true
