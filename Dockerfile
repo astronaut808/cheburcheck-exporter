@@ -13,7 +13,7 @@ RUN mkdir -p /build/runtime-data /build/runtime-config
 
 FROM gcr.io/distroless/cc-debian13:nonroot@sha256:cb87acc574abe719b6e5c547384defa2f7b1f24af9605d3f618cf852495d8be2 AS gcc-runtime
 
-FROM gcr.io/distroless/base-nossl-debian13:nonroot@sha256:4006ac92504be607b70de01d1f64f38288c69fcd8faa820f6d3aed266ea32ac5
+FROM gcr.io/distroless/base-nossl-debian13:nonroot@sha256:a6d287ece9070d33e24682f426e24c95f3ee30ca5a5ffc0826d6be87aba0441b
 # Rust links libgcc dynamically. Keep its Debian metadata and copyright in the image.
 COPY --from=gcc-runtime /usr/lib/*-linux-gnu/libgcc_s.so.1 /usr/lib/
 COPY --from=gcc-runtime /var/lib/dpkg/status.d/gcc-14-base /var/lib/dpkg/status.d/libgcc-s1 /var/lib/dpkg/status.d/

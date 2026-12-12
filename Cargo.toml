@@ -1,6 +1,6 @@
 [package]
 name = "cheburcheck-exporter"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 license = "BSD-3-Clause"
 description = "Small Prometheus exporter for Cheburcheck static and dynamic checks"
@@ -11,7 +11,7 @@ axum = "0.8"
 tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "stream", "json"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 serde_yaml = "0.9"
 humantime = "2"
 ipnet = "2"

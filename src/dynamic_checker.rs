@@ -1183,6 +1183,73 @@ mod tests {
         ));
     }
 
+    async fn fetch_coverage_fixture(sse: &'static str) -> DynamicSnapshot {
+        let app = Router::new()
+            .route(
+                "/api/v1/check",
+                get(|| async { Json(serde_json::json!({"id": SIGNED_CONTEXT})) }),
+            )
+            .route(
+                "/api/v1/probe/{context}",
+                get(move |headers: HeaderMap| async move {
+                    assert_authorized(&headers);
+                    ([(reqwest::header::CONTENT_TYPE, "text/event-stream")], sse)
+                }),
+            );
+        let server = serve(app).await;
+        DynamicClient::fixture(&server.origin)
+            .fetch("example.com")
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn http_accepts_zero_probe_coverage() {
+        for (expected, sse) in [
+            (
+                0,
+                concat!(
+                    "event: started\ndata: {\"online_probes\":0}\n\n",
+                    "event: done\ndata: {\"status\":\"done\",\"response_count\":0,\"online_probes\":0}\n\n",
+                ),
+            ),
+            (
+                5,
+                concat!(
+                    "event: started\ndata: {\"online_probes\":5}\n\n",
+                    "event: done\ndata: {\"status\":\"done\",\"response_count\":0,\"online_probes\":5}\n\n",
+                ),
+            ),
+        ] {
+            let snapshot = fetch_coverage_fixture(sse).await;
+
+            assert_eq!(snapshot.online_probes, expected);
+            assert_eq!(snapshot.responded_probes, 0);
+            assert!(snapshot.probes.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn http_accepts_partial_probe_coverage() {
+        let snapshot = fetch_coverage_fixture(concat!(
+            "event: started\ndata: {\"online_probes\":5}\n\n",
+            "event: result\ndata: {\"probe_id\":\"7\",\"cached\":true,\"verdicts\":[\"tspu_block\"]}\n\n",
+            "event: result\ndata: {\"probe_id\":\"9\",\"cached\":false,\"verdicts\":[\"ok\"]}\n\n",
+            "event: done\ndata: {\"status\":\"done\",\"response_count\":2,\"online_probes\":5}\n\n",
+        ))
+        .await;
+
+        assert_eq!(snapshot.online_probes, 5);
+        assert_eq!(snapshot.responded_probes, 2);
+        assert_eq!(snapshot.probes.len(), 2);
+        assert_eq!(snapshot.probes[0].probe_id, "7");
+        assert_eq!(snapshot.probes[0].cached, Some(true));
+        assert_eq!(snapshot.probes[0].verdicts, ["tspu_block"]);
+        assert_eq!(snapshot.probes[1].probe_id, "9");
+        assert_eq!(snapshot.probes[1].cached, Some(false));
+        assert_eq!(snapshot.probes[1].verdicts, ["ok"]);
+    }
+
     fn apply(parser: &mut SseParser, builder: &mut SnapshotBuilder, input: &[u8]) {
         for event in parser.push(input).unwrap() {
             builder.handle(event).unwrap();
