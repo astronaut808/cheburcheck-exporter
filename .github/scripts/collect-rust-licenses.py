@@ -69,9 +69,7 @@ def copy_notices(package, output):
         shutil.copyfile(source, destination)
 
 
-def main(output):
-    version = subprocess.check_output(["rustc", "-vV"], text=True)
-    target = next(line.split()[1] for line in version.splitlines() if line.startswith("host: "))
+def main(output, target):
     metadata = json.loads(subprocess.check_output([
         "cargo", "metadata", "--offline", "--locked", "--format-version", "1",
         "--filter-platform", target,
@@ -94,4 +92,4 @@ def main(output):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]))
+    main(Path(sys.argv[1]), sys.argv[2])
