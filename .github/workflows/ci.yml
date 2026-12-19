@@ -93,48 +93,29 @@ jobs:
           version: v0.74.0
 
   docker:
-    name: docker
-    needs:
-      - rust
-      - audit
-    runs-on: ubuntu-24.04
+    name: ${{ matrix.job }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {job: docker, runner: ubuntu-24.04, arch: amd64, machine: x86_64}
+          - {job: docker-arm64, runner: ubuntu-24.04-arm, arch: arm64, machine: aarch64}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
-    concurrency:
-      group: ghcr-${{ github.event_name == 'push' && github.ref_type == 'tag' && 'release' || github.run_id }}
-
-    outputs:
-      image: ${{ steps.publish.outputs.image }}
-
-    permissions:
-      contents: read
-      packages: write # Publish the checked image from a stable tag push.
-
+    env:
+      ARCH: ${{ matrix.arch }}
+      MACHINE: ${{ matrix.machine }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: ${{ github.ref_type == 'tag' && '0' || '1' }}
-
-      - name: Verify release tag
-        id: release_tag
-        if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
-        shell: bash
-        run: |
-          tag="$GITHUB_REF_NAME"
-          bash .github/scripts/release-notes.sh "$tag" >/dev/null
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
-          test "$tag" = "v$version"
-          test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$(git rev-parse HEAD)"
-          git merge-base --is-ancestor HEAD refs/remotes/origin/master
-          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
-
       - name: Build image
         run: |
           docker build --pull --tag cheburcheck-exporter:ci \
             --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" .
 
-      - name: Smoke test image
-        run: .github/scripts/docker-smoke.sh cheburcheck-exporter:ci
+      - name: Verify static PIE and runtime
+        run: .github/scripts/docker-smoke.sh cheburcheck-exporter:ci "$MACHINE"
 
       - name: Trivy image scan
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
@@ -146,8 +127,65 @@ jobs:
           exit-code: "1"
           version: v0.74.0
 
+      - name: Save tested release image
+        if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+        run: |
+          docker tag cheburcheck-exporter:ci "cheburcheck-exporter:ci-$ARCH"
+          docker save -o "$RUNNER_TEMP/$ARCH.tar" "cheburcheck-exporter:ci-$ARCH"
+      - name: Transfer tested release image
+        if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.arch }}
+          path: ${{ runner.temp }}/${{ matrix.arch }}.tar
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  publish:
+    name: publish
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    needs: [rust, audit, docker]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    concurrency: ghcr-release
+    outputs:
+      image: ${{ steps.publish.outputs.image }}
+
+    permissions:
+      contents: read
+      packages: write # Publish the checked image from a stable tag push.
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Verify release tag
+        id: release_tag
+        shell: bash
+        run: |
+          tag="$GITHUB_REF_NAME"
+          bash .github/scripts/release-notes.sh "$tag" >/dev/null
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          test "$tag" = "v$version"
+          test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$(git rev-parse HEAD)"
+          git merge-base --is-ancestor HEAD refs/remotes/origin/master
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Download tested images from this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-*
+          path: ${{ runner.temp }}/images
+          merge-multiple: true
+      - name: Load both architectures
+        run: |
+          docker load -i "$RUNNER_TEMP/images/amd64.tar"
+          docker load -i "$RUNNER_TEMP/images/arm64.tar"
+
       - name: Log in to GHCR
-        if: steps.release_tag.outputs.tag != ''
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -156,7 +194,6 @@ jobs:
 
       - name: Tag and push image
         id: publish
-        if: steps.release_tag.outputs.tag != ''
         env:
           TAG: ${{ steps.release_tag.outputs.tag }}
         shell: bash
@@ -165,7 +202,7 @@ jobs:
   release:
     name: release
     if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
-    needs: docker
+    needs: publish
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -178,13 +215,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-          IMAGE: ${{ needs.docker.outputs.image }}
+          IMAGE: ${{ needs.publish.outputs.image }}
         shell: bash
         run: |
           test -n "$IMAGE"
           notes="$RUNNER_TEMP/release-notes.md"
           bash .github/scripts/release-notes.sh "$TAG" > "$notes"
-          printf '\nОбраз для Linux amd64\n\n%s\n\n[Обновление и откат](%s/%s/blob/%s/docs/upgrading.md)\n' \
+          printf '\nОбраз для Linux amd64 и arm64\n\n%s\n\n[Обновление и откат](%s/%s/blob/%s/docs/upgrading.md)\n' \
             "$IMAGE" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$TAG" >> "$notes"
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$notes"
