@@ -1,6 +1,6 @@
 [package]
 name = "cheburcheck-exporter"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2024"
 license = "BSD-3-Clause"
 description = "Small Prometheus exporter for Cheburcheck static and dynamic checks"
